@@ -39,14 +39,10 @@ curl -s -i http://127.0.0.1:3000/not-found
 # {"error":{"code":"NOT_FOUND","message":"Route not found","path":"/not-found"}}
 ```
 
-端口与日志级别通过环境变量控制：
+端口与日志级别通过环境变量控制（模板见 `.env.example`，键仅 `PORT` 与 `LOG_LEVEL`）：
 
-```dotenv
-# HTTP 监听端口（1-65535，默认 3000）
-PORT=3000
-
-# 日志级别：fatal | error | warn | info | debug | trace | silent（默认 info）
-LOG_LEVEL=info
+```bash
+cp .env.example .env
 ```
 
 | 变量 | 默认值 | 说明 |
@@ -100,7 +96,7 @@ DRAFT → ACTIVE → DEPRECATED → RETIRED
 - `assertTransition(from, to)`：非法抛 `InvalidApiVersionTransitionError`（`code = INVALID_API_VERSION_TRANSITION`）；
 - `nextStatuses(from)`：返回允许的下一状态，`RETIRED` 为空数组。
 
-只允许相邻正向迁移：`DRAFT → RETIRED`、`ACTIVE → RETIRED`、任意回退均会被拒绝。
+只允许相邻正向迁移：`DRAFT → ACTIVE → DEPRECATED → RETIRED`。任何跳级（如 `DRAFT → RETIRED`、`ACTIVE → RETIRED`）、任意回退（如 `ACTIVE → DRAFT`）以及自环（如 `ACTIVE → ACTIVE`）均会被拒绝。迁移表在运行时深冻结，`nextStatuses` 返回冻结副本。
 
 > 说明：PRD 未定义 `Baseline` / `Execution` 的状态枚举，骨架中的取值为暂定，后续 Work 需确认。
 

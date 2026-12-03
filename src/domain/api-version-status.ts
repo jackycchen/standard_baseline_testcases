@@ -16,15 +16,32 @@ export const ApiVersionStatus = {
 
 export type ApiVersionStatus = (typeof ApiVersionStatus)[keyof typeof ApiVersionStatus];
 
-/** 每个状态允许到达的下一状态（只读，避免调用方篡改）。 */
-export const API_VERSION_TRANSITIONS: Readonly<
-  Record<ApiVersionStatus, readonly ApiVersionStatus[]>
-> = {
+/**
+ * 每个状态允许到达的下一状态。
+ *
+ * 迁移表在运行时深冻结：调用方即使拿到引用也无法 push/改写，避免全局状态机被篡改。
+ */
+const TRANSITIONS: Record<ApiVersionStatus, readonly ApiVersionStatus[]> = {
   [ApiVersionStatus.DRAFT]: [ApiVersionStatus.ACTIVE],
   [ApiVersionStatus.ACTIVE]: [ApiVersionStatus.DEPRECATED],
   [ApiVersionStatus.DEPRECATED]: [ApiVersionStatus.RETIRED],
   [ApiVersionStatus.RETIRED]: [],
 };
+
+function deepFreeze<T extends object>(value: T): T {
+  for (const key of Object.keys(value)) {
+    const child = (value as Record<string, unknown>)[key];
+    if (typeof child === "object" && child !== null) {
+      deepFreeze(child);
+    }
+  }
+
+  return Object.freeze(value);
+}
+
+export const API_VERSION_TRANSITIONS: Readonly<
+  Record<ApiVersionStatus, readonly ApiVersionStatus[]>
+> = deepFreeze(TRANSITIONS);
 
 export class InvalidApiVersionTransitionError extends Error {
   readonly code = "INVALID_API_VERSION_TRANSITION" as const;
@@ -54,11 +71,15 @@ export function assertTransition(from: ApiVersionStatus, to: ApiVersionStatus): 
   }
 }
 
-/** 返回该状态允许的下一状态列表；终态 RETIRED 返回空数组。 */
+/**
+ * 返回该状态允许的下一状态列表；终态 RETIRED 返回空数组。
+ *
+ * 始终返回冻结副本，调用方无法通过返回值反向修改内部迁移表。
+ */
 export function nextStatuses(from: ApiVersionStatus): readonly ApiVersionStatus[] {
   const allowed = (API_VERSION_TRANSITIONS as Readonly<Record<string, readonly ApiVersionStatus[]>>)[
     from
   ];
 
-  return allowed ?? [];
+  return Object.freeze([...(allowed ?? [])]);
 }
