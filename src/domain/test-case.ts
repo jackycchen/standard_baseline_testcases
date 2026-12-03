@@ -3,6 +3,7 @@
  * 请求/响应规格保持与具体执行引擎解耦，仅描述报文本身。
  */
 import type { AuditFields, JsonValue } from "./common.js";
+import type { TestCaseVersion } from "./test-case-version.js";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE";
 
@@ -44,5 +45,5 @@ export interface TestCase extends AuditFields {
   enabled: boolean;
   tags: string[];
   /** 指向 TestCaseVersion 的当前版本。 */
-  currentVersionId?: string;
+  currentVersionId?: TestCaseVersion["id"];
 }

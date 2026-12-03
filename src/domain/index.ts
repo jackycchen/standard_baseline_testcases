@@ -6,5 +6,6 @@ export * from "./api.js";
 export * from "./api-version-status.js";
 export * from "./api-version.js";
 export * from "./test-case.js";
+export * from "./test-case-version.js";
 export * from "./baseline.js";
 export * from "./execution.js";

@@ -6,6 +6,7 @@
  * 注意：PRD 未定义 Baseline 状态枚举，此处为骨架期暂定值，后续需确认。
  */
 import type { AuditFields, JsonValue } from "./common.js";
+import type { TestCaseVersion } from "./test-case-version.js";
 
 export const BASELINE_STATUS = {
   DRAFT: "DRAFT",
@@ -19,7 +20,7 @@ export interface BaselineItem {
   id: string;
   baselineId: string;
   testCaseId: string;
-  caseVersionId: string;
+  caseVersionId: TestCaseVersion["id"];
   /** 是否为门禁必过项。 */
   required: boolean;
   /** 该项的匹配/忽略规则快照，骨架期保留原始 JSON。 */

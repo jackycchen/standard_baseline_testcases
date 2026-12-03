@@ -39,11 +39,16 @@ curl -s -i http://127.0.0.1:3000/not-found
 # {"error":{"code":"NOT_FOUND","message":"Route not found","path":"/not-found"}}
 ```
 
-端口与日志级别通过环境变量控制（模板见 `.env.example`，键仅 `PORT` 与 `LOG_LEVEL`）：
+端口与日志级别通过环境变量控制（模板见根目录 `.env.example`，键仅 `PORT` 与 `LOG_LEVEL`）：
 
 ```bash
 cp .env.example .env
+
+npm start                            # 等价 node dist/index.js，不会自动加载 .env
+node --env-file=.env dist/index.js   # 需要 .env 生效时使用
 ```
+
+> `npm start` **不会**自动读取 `.env`。若希望模板中的值生效，请使用 `node --env-file=.env dist/index.js`，或在 shell 中直接 `export PORT=3000 LOG_LEVEL=info`。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -67,16 +72,17 @@ cp .env.example .env
 - `src/config.ts`：`PORT` / `LOG_LEVEL` 解析纯函数，非法值直接抛错。
 - `src/version.ts`：运行时读取根 `package.json` 的版本号，失败降级为 `0.0.0`。
 - `src/server.ts`：Fastify 组装根，仅注册 `GET /healthz` 与统一 404。
-- `src/index.ts`：读取环境变量、监听 `0.0.0.0`、处理 `SIGINT` / `SIGTERM` 优雅退出。
+- `src/index.ts`：读取环境变量、监听 `0.0.0.0`、处理 `SIGINT` / `SIGTERM` 优雅退出（10 秒超时后强制退出）。
 
 ## 领域模型
 
 `src/domain/` 定义以下类型：
 
 - `Api`：逻辑接口，业务身份跨版本稳定。
-- `ApiVersion`：具体契约版本，含 `status`、`isDefault` 等字段。
+- `ApiVersion`：具体契约版本，含 `status`、`isDefault`、`versionLabel`、`versionSource`、`pathPattern` / `versionRegex`、`headerKey` / `queryKey`、`mediaType`、`compatibility`、`previousVersionId`、`signatureHash` 等字段。
 - `TestCase` / `HttpRequestSpec` / `HttpResponseSpec`：标准用例及请求响应规格。
-- `Baseline` / `BaselineItem`：基线快照，`BaselineItem` 引用 `TestCaseVersion`。
+- `TestCaseVersion`：用例的不可变版本快照，`TestCase.currentVersionId` 指向它。
+- `Baseline` / `BaselineItem`：基线快照，`BaselineItem.caseVersionId` 引用 `TestCaseVersion`。
 - `Execution` / `ExecutionResult`：一次回归执行及其结果。
 - `JsonValue`、`HttpMethod` 等通用类型。
 
@@ -145,6 +151,7 @@ interface BlobStore {
 |---|---|
 | `npm ci` | 按 `package-lock.json` 安装依赖 |
 | `npm run typecheck` | `tsc --noEmit`，校验 `src/` 与 `tests/` |
+| `npm run lint` | 零依赖 lint 别名，等价 `npm run typecheck`（devDependencies 白名单暂不允许 ESLint） |
 | `npm test` | `node --import tsx --test tests/*.test.ts` |
 | `npm run build` | `tsc -p tsconfig.build.json`，输出 `dist/` |
 | `npm start` | `node dist/index.js` |

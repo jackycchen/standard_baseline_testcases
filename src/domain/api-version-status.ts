@@ -74,6 +74,7 @@ export function assertTransition(from: ApiVersionStatus, to: ApiVersionStatus): 
 /**
  * 返回该状态允许的下一状态列表；终态 RETIRED 返回空数组。
  *
+ * 对未知状态值（包括原型链键如 "toString"）返回空数组，不抛 TypeError；
  * 始终返回冻结副本，调用方无法通过返回值反向修改内部迁移表。
  */
 export function nextStatuses(from: ApiVersionStatus): readonly ApiVersionStatus[] {
@@ -81,5 +82,6 @@ export function nextStatuses(from: ApiVersionStatus): readonly ApiVersionStatus[
     from
   ];
 
-  return Object.freeze([...(allowed ?? [])]);
+  // 原型链键会取到函数而非数组，因此必须显式用 Array.isArray 收窄。
+  return Object.freeze(Array.isArray(allowed) ? [...allowed] : []);
 }

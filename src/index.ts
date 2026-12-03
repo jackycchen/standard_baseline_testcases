@@ -11,6 +11,9 @@ const app = buildServer({ logger: { level } });
 
 let shuttingDown = false;
 
+/** 优雅退出上限：超时后强制退出，避免 keep-alive 连接无限阻塞。 */
+const SHUTDOWN_TIMEOUT_MS = 10_000;
+
 async function shutdown(signal: NodeJS.Signals): Promise<void> {
   if (shuttingDown) {
     return;
@@ -18,10 +21,19 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
   shuttingDown = true;
 
   app.log.info({ signal }, "shutting down");
+
+  const forceExit = setTimeout(() => {
+    app.log.error({ signal, timeoutMs: SHUTDOWN_TIMEOUT_MS }, "graceful shutdown timed out");
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT_MS);
+  forceExit.unref();
+
   try {
     await app.close();
+    clearTimeout(forceExit);
     process.exit(0);
   } catch (error) {
+    clearTimeout(forceExit);
     app.log.error({ err: error }, "failed to close server");
     process.exit(1);
   }

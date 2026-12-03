@@ -75,6 +75,16 @@ test("RETIRED 为终态，迁移表覆盖全部状态", () => {
   assert.deepEqual(Object.keys(API_VERSION_TRANSITIONS).sort(), states);
 });
 
+test("nextStatuses 对未知状态值返回空数组而非抛错", () => {
+  for (const unknown of ["toString", "__proto__", "UNKNOWN_STATUS"]) {
+    assert.deepEqual(
+      nextStatuses(unknown as ApiVersionStatus),
+      [],
+      `${unknown} 应返回空数组`,
+    );
+  }
+});
+
 test("迁移表运行时深冻结，nextStatuses 返回独立副本", () => {
   assert.ok(Object.isFrozen(API_VERSION_TRANSITIONS), "迁移表应被冻结");
   for (const status of Object.values(ApiVersionStatus)) {
