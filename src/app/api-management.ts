@@ -210,7 +210,17 @@ export class ApiManagementService {
     await this.requireApi(projectId, apiId);
 
     const validated = validateCreateApiVersionInput(input);
-    const { config, isDefault } = validated;
+    const { config } = validated;
+
+    // 新版本固定为 DRAFT，而默认版本只能是 ACTIVE/DEPRECATED，
+    // 因此创建时声明 isDefault 一律拒绝，且必须在落库前失败，避免留下半成品版本。
+    if (validated.isDefault) {
+      throw new AppError(
+        "VERSION_NOT_DEFAULTABLE",
+        "A newly created Api version is always DRAFT and cannot be the default version",
+        { apiId },
+      );
+    }
 
     if (config.previousVersionId !== undefined) {
       await this.assertPreviousVersion(apiId, config.previousVersionId, null);
@@ -223,7 +233,7 @@ export class ApiManagementService {
       versionLabel: config.versionLabel,
       versionSource: config.versionSource,
       status: ApiVersionStatus.DRAFT,
-      isDefault,
+      isDefault: false,
       compatibility: config.compatibility,
       createdAt: now,
       updatedAt: now,
@@ -275,17 +285,38 @@ export class ApiManagementService {
       throw new DomainValidationError(["at least one field must be provided"]);
     }
 
+    // 默认版本守卫：只有 ACTIVE/DEPRECATED 能成为默认；RETIRED 优先返回既有错误，
+    // DRAFT 则明确不可设默认（默认版本变更本身不算「编辑」）。
+    if (input.isDefault !== undefined && version.status === ApiVersionStatus.RETIRED) {
+      throw new AppError("VERSION_RETIRED", "A RETIRED version cannot be the default version", {
+        versionId: version.id,
+      });
+    }
+    if (input.isDefault === true && version.status === ApiVersionStatus.DRAFT) {
+      throw new AppError(
+        "VERSION_NOT_DEFAULTABLE",
+        "A DRAFT version cannot be the default version",
+        { versionId: version.id, status: version.status },
+      );
+    }
+
+    // 可变性守卫：除 isDefault 外的字段只有 DRAFT 允许修改。
+    if (
+      version.status !== ApiVersionStatus.DRAFT &&
+      Object.keys(input).some((key) => key !== "isDefault")
+    ) {
+      throw new AppError(
+        "VERSION_NOT_EDITABLE",
+        `Api version ${version.id} is ${version.status} and cannot be modified`,
+        { versionId: version.id, status: version.status },
+      );
+    }
+
     const config = mergeApiVersionUpdate(version, input);
     await this.assertLabelAvailable(apiId, config.versionLabel, version.id);
 
     if (config.previousVersionId !== undefined) {
       await this.assertPreviousVersion(apiId, config.previousVersionId, version.id);
-    }
-
-    if (input.isDefault === true && version.status === ApiVersionStatus.RETIRED) {
-      throw new AppError("VERSION_RETIRED", "A RETIRED version cannot be the default version", {
-        versionId: version.id,
-      });
     }
 
     const next: ApiVersion = {
@@ -316,6 +347,15 @@ export class ApiManagementService {
     await this.requireActiveProject(projectId);
     await this.requireApi(projectId, apiId);
     const version = await this.requireVersion(apiId, versionId);
+
+    // 只有 DRAFT 版本可以被删除；已激活/下线版本必须保留审计链。
+    if (version.status !== ApiVersionStatus.DRAFT) {
+      throw new AppError(
+        "VERSION_NOT_EDITABLE",
+        `Api version ${version.id} is ${version.status} and cannot be deleted`,
+        { versionId: version.id, status: version.status },
+      );
+    }
 
     if (version.isDefault) {
       await this.versions.setDefaultForApi(apiId, null);
@@ -384,6 +424,13 @@ export class ApiManagementService {
       throw new AppError("VERSION_RETIRED", "A RETIRED version cannot be the default version", {
         versionId,
       });
+    }
+    if (version.status === ApiVersionStatus.DRAFT) {
+      throw new AppError(
+        "VERSION_NOT_DEFAULTABLE",
+        "A DRAFT version cannot be the default version",
+        { versionId, status: version.status },
+      );
     }
 
     await this.versions.setDefaultForApi(apiId, versionId);

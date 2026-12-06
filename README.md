@@ -193,6 +193,8 @@ interface BlobStore {
 | `VERSION_NOT_IDENTIFIED` | 40404 | 404 | 显式标记未命中：存在未命中的标记（即使另一个标记命中了唯一版本），或所有标记均无匹配；以及请求未携带标记且无默认版本 |
 | `VERSION_RETIRED` | 40405 | 404 | 版本已下线（RETIRED） |
 | `DUPLICATE_API` / `DUPLICATE_VERSION` / `INVALID_STATUS_TRANSITION` | 40901 | 409 | 版本/接口冲突、非法状态迁移 |
+| `VERSION_NOT_DEFAULTABLE` | 40901 | 409 | 版本当前状态不允许作为默认版本：创建时固定 DRAFT（不能声明 `isDefault`），DRAFT 也不能被设为默认 |
+| `VERSION_NOT_EDITABLE` | 40901 | 409 | 仅 DRAFT 版本允许 PATCH/DELETE；ACTIVE/DEPRECATED/RETIRED 的修改与删除被拒绝 |
 | `VERSION_AMBIGUOUS` | 40902 | 409 | 多个版本同时命中，需显式指定 |
 
 > 版本标签按「去空白 + 去数字前 v 前缀 + 小写」归一化，因此 `v2`、`V2`、`2` 视为同一版本。
@@ -202,6 +204,12 @@ interface BlobStore {
 > `VERSION_NOT_IDENTIFIED`；多个标记命中不同版本则返回 `VERSION_AMBIGUOUS`。请求中不存在的
 > 识别字段不会计入标记，只有完全未携带任何标记时才回退默认版本。
 > 兼容性为 `COMPATIBLE`/`BREAKING` 时必须声明同 Api 的 `previousVersionId`；`RETIRED` 会自动清除默认版本。
+> 默认版本只能是 `ACTIVE`/`DEPRECATED`：新版本固定为 `DRAFT`，创建时声明 `isDefault: true` 返回
+> `VERSION_NOT_DEFAULTABLE`，`PUT /default` 对 DRAFT 同样返回该错误；`ACTIVE`/`DEPRECATED`
+> 迁移到 `RETIRED` 时自动清除默认。
+> 只有 `DRAFT` 版本允许 `PATCH` 与 `DELETE`；`ACTIVE`/`DEPRECATED`/`RETIRED` 返回
+> `VERSION_NOT_EDITABLE`。状态迁移、设默认/取消默认不受可变性限制（默认变更优先遵循
+> 默认版本规则：RETIRED 返回 `VERSION_RETIRED`，DRAFT 返回 `VERSION_NOT_DEFAULTABLE`）。
 
 ## 本地命令
 
