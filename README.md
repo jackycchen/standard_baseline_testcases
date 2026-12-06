@@ -1,7 +1,9 @@
 # 圭臬 CanonAPI 接口标准测试集与基线回归平台
 
-> **当前状态：项目骨架。** 本仓库只交付可运行、可测试的工程骨架，不包含任何业务读写逻辑。
-> 业务能力（用例录制、基线管理、执行、差异、MCP、持久化等）由后续 Work 实现。
+> **当前状态：首个 P0 垂直切片。** 已实现项目、接口（Api）与接口版本（ApiVersion）
+> 的最小管理能力：领域校验、状态机、单默认版本、兼容性声明、PATH/HEADER/QUERY 版本识别，
+> 以及基于内存仓储的 REST API。录制导入、用例、基线、执行、差异、MCP、前端与数据库迁移
+> 仍由后续 Work 实现。
 
 ## 技术栈
 
@@ -61,24 +63,25 @@ node --env-file=.env dist/index.js   # 需要 .env 生效时使用
 
 | 层 | 目录 | 职责 | 本 Work 状态 |
 |---|---|---|---|
-| 接入层 | `src/access/{web,mcp,ci}` | Web UI、Canon MCP、CI API 三个入口的协议适配 | 仅类型化占位，不实现协议 |
-| 应用层 | `src/app/` | 接口与版本管理、用例、基线、执行、差异、报表编排 | 仅服务边界占位 |
-| 能力层 | `src/capability/` | 版本解析、匹配、差异、权限、审计、存储抽象 | 占位；仅 `BlobStore` 接口与内存实现可用 |
+| 接入层 | `src/access/http` | REST 路由与统一错误处理器 | **已实现**（`/api/v1`） |
+| 应用层 | `src/app/` | 接口与版本管理编排、仓储端口与 AppError | **已实现**（api-management）；其余占位 |
+| 能力层 | `src/capability/` | 版本解析、匹配、差异、权限、审计、存储抽象 | `version-resolver` 与 `BlobStore` 已实现；其余占位 |
 | 领域层 | `src/domain/` | 领域类型、状态机常量与纯函数 | **已实现**（纯类型 + 纯函数） |
-| 存储层 | `src/storage/{pg,redis,blob}` | PostgreSQL、Redis、内容寻址存储 | 空占位，不建立任何连接 |
+| 存储层 | `src/storage/` | PostgreSQL、Redis、内容寻址存储；内存仓储 | `memory/` 已实现；`pg`/`redis`/`blob` 仍为空占位 |
 
 进程装配：
 
 - `src/config.ts`：`PORT` / `LOG_LEVEL` 解析纯函数，非法值直接抛错。
 - `src/version.ts`：运行时读取根 `package.json` 的版本号，失败降级为 `0.0.0`。
-- `src/server.ts`：Fastify 组装根，仅注册 `GET /healthz` 与统一 404。
+- `src/server.ts`：Fastify 组装根；默认装配内存仓储与 `ApiManagementService`，注册 `/healthz`、`/api/v1` 路由与统一错误处理器。
 - `src/index.ts`：读取环境变量、监听 `0.0.0.0`、处理 `SIGINT` / `SIGTERM` 优雅退出（10 秒超时后强制退出）。
 
 ## 领域模型
 
 `src/domain/` 定义以下类型：
 
-- `Api`：逻辑接口，业务身份跨版本稳定。
+- `Project`：项目（名称、描述、`ACTIVE`/`ARCHIVED` 状态）。
+- `Api`：逻辑接口，业务身份为「服务 + 方法 + 路径模式」。
 - `ApiVersion`：具体契约版本，含 `status`、`isDefault`、`versionLabel`、`versionSource`、`pathPattern` / `versionRegex`、`headerKey` / `queryKey`、`mediaType`、`compatibility`、`previousVersionId`、`signatureHash` 等字段。
 - `TestCase` / `HttpRequestSpec` / `HttpResponseSpec`：标准用例及请求响应规格。
 - `TestCaseVersion`：用例的不可变版本快照，`TestCase.currentVersionId` 指向它。
@@ -145,6 +148,56 @@ interface BlobStore {
 }
 ```
 
+### REST API（`/api/v1`，本切片）
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /api/v1/projects` | 创建项目 |
+| `GET /api/v1/projects` | 项目列表（`{ items }`） |
+| `GET /api/v1/projects/:projectId` | 项目详情 |
+| `PATCH /api/v1/projects/:projectId` | 更新项目 |
+| `POST /api/v1/projects/:projectId/archive` | 归档项目（幂等；归档后拒绝写操作） |
+| `POST /api/v1/projects/:projectId/apis` | 登记 Api（唯一标识：service + method + pathPattern） |
+| `GET /api/v1/projects/:projectId/apis` | Api 列表 |
+| `GET /api/v1/projects/:projectId/apis/:apiId` | Api 详情 |
+| `PATCH /api/v1/projects/:projectId/apis/:apiId` | 更新 Api 元信息 |
+| `DELETE /api/v1/projects/:projectId/apis/:apiId` | 删除 Api 及其版本 |
+| `POST /api/v1/projects/:projectId/apis/:apiId/versions` | 登记 ApiVersion（初始状态固定 DRAFT） |
+| `GET /api/v1/projects/:projectId/apis/:apiId/versions` | 版本列表 |
+| `GET/PATCH/DELETE /api/v1/projects/:projectId/apis/:apiId/versions/:versionId` | 版本详情/更新/删除 |
+| `POST /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/transitions` | 状态迁移，body `{ "to": "ACTIVE" }` |
+| `PUT/DELETE /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/default` | 设为/取消默认版本 |
+| `POST /api/v1/projects/:projectId/apis/:apiId/resolve-version` | 版本识别，body `{ "path": "...", "headers": {}, "query": {} }` |
+
+错误统一返回：
+
+```json
+{
+  "error": {
+    "code": "VERSION_AMBIGUOUS",
+    "numericCode": 40902,
+    "message": "Api version is ambiguous; please specify the version explicitly",
+    "path": "/api/v1/projects/p1/apis/a1/resolve-version",
+    "details": { "candidates": [] }
+  }
+}
+```
+
+| code | numericCode | HTTP | 含义 |
+|---|---|---|---|
+| `VALIDATION_ERROR` | 40001 | 400 | 参数/领域校验失败，`details.issues` 列出全部问题 |
+| `PROJECT_NOT_FOUND` | — | 404 | 项目不存在（PRD 未定义项目级数字码） |
+| `PROJECT_ARCHIVED` | — | 409 | 项目已归档，拒绝写操作 |
+| `API_NOT_FOUND` | 40401 | 404 | 接口不存在或不属于该项目 |
+| `API_VERSION_NOT_FOUND` | 40404 | 404 | 版本不存在 |
+| `VERSION_NOT_IDENTIFIED` | 40404 | 404 | 请求未携带版本标记且无默认版本，或标记无匹配 |
+| `VERSION_RETIRED` | 40405 | 404 | 版本已下线（RETIRED） |
+| `DUPLICATE_API` / `DUPLICATE_VERSION` / `INVALID_STATUS_TRANSITION` | 40901 | 409 | 版本/接口冲突、非法状态迁移 |
+| `VERSION_AMBIGUOUS` | 40902 | 409 | 多个版本同时命中，需显式指定 |
+
+> 版本标签按「去空白 + 去数字前 v 前缀 + 小写」归一化，因此 `v2`、`V2`、`2` 视为同一版本。
+> 兼容性为 `COMPATIBLE`/`BREAKING` 时必须声明同 Api 的 `previousVersionId`；`RETIRED` 会自动清除默认版本。
+
 ## 本地命令
 
 | 命令 | 作用 |
@@ -176,28 +229,27 @@ kill "$SERVER_PID"
 
 预期：类型检查与测试全绿；`/healthz` 返回 `{"status":"ok","version":"0.1.0"}`；未知路径返回 `404`。
 
-## 本 Work 明确不做
+## 本切片明确不做
 
-- 任何业务读写逻辑、数据库迁移与 SQL；
-- Redis 连接与缓存实现；
-- MCP 工具协议、Resource URI 与认证实现；
+- 录制导入、用例、基线、执行、差异、MCP、前端；
+- PostgreSQL/Redis 物理实现、数据库迁移与 SQL（仓储通过 `src/app/repositories.ts` 端口预留替换点）；
 - 匹配引擎与差异引擎算法；
-- 录制导入、报表、执行调度；
-- Docker 镜像与 CI 流水线配置；
-- 鉴权、CORS、限流等安全策略（后续接入层 Work 补齐）。
+- 分页、ETag、鉴权、CORS、限流（后续接入层 Work 补齐）。
 
 ## 目录一览
 
 ```text
 src/
-├── access/            # 接入层占位：web / mcp / ci
-├── app/               # 应用服务层占位
-├── capability/        # 能力层占位；storage 含 BlobStore + 内存实现
-├── domain/            # 领域类型与 ApiVersion 状态机（已实现）
-├── storage/           # 存储层空占位：pg / redis / blob
+├── access/
+│   ├── http/          # REST 路由、统一错误 envelope（/api/v1）
+│   └── {web,mcp,ci}/  # 其他接入协议占位
+├── app/               # ApiManagementService、仓储端口、AppError；其余服务占位
+├── capability/        # version-resolver 已实现；storage 含 BlobStore + 内存实现
+├── domain/            # 领域类型、校验、状态机、版本识别纯函数
+├── storage/           # memory 内存仓储；pg / redis / blob 占位
 ├── config.ts          # 环境变量解析
 ├── version.ts         # 运行时版本号
-├── server.ts          # Fastify 组装根
+├── server.ts          # Fastify 组装根（组合根）
 └── index.ts           # 进程入口
 tests/                 # node:test 测试（flat，便于 shell 展开）
 ```

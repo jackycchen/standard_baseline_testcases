@@ -6,10 +6,14 @@ import type { AuditFields, ISODateString } from "./common.js";
 import type { ApiVersionStatus } from "./api-version-status.js";
 
 /** 版本识别策略，对齐 PRD F-015 / 11.3 version_source。 */
-export type ApiVersionSource = "PATH" | "HEADER" | "QUERY" | "MEDIA_TYPE" | "MANUAL";
+export const API_VERSION_SOURCES = ["PATH", "HEADER", "QUERY", "MEDIA_TYPE", "MANUAL"] as const;
+
+export type ApiVersionSource = (typeof API_VERSION_SOURCES)[number];
 
 /** 兼容性声明，对齐 PRD F-019 / 11.3 compatibility。 */
-export type ApiVersionCompatibility = "COMPATIBLE" | "BREAKING" | "UNKNOWN";
+export const API_VERSION_COMPATIBILITIES = ["COMPATIBLE", "BREAKING", "UNKNOWN"] as const;
+
+export type ApiVersionCompatibility = (typeof API_VERSION_COMPATIBILITIES)[number];
 
 export interface ApiVersion extends AuditFields {
   id: string;
@@ -23,7 +27,7 @@ export interface ApiVersion extends AuditFields {
   isDefault: boolean;
   /** PATH 识别策略使用的路径模式。 */
   pathPattern?: string;
-  /** PATH 识别策略使用的版本正则。 */
+  /** PATH 识别策略使用的版本正则，例如 v(\d+)。 */
   versionRegex?: string;
   /** HEADER 识别策略使用的请求头名。 */
   headerKey?: string;
@@ -35,7 +39,7 @@ export interface ApiVersion extends AuditFields {
   compatibility: ApiVersionCompatibility;
   /** 上一版本 ApiVersion.id，首个版本为空。 */
   previousVersionId?: string;
-  /** 契约签名/指纹（SHA-256 十六进制），骨架阶段仅占位。 */
+  /** 契约签名/指纹（SHA-256 十六进制），本切片仅占位。 */
   signatureHash?: string;
   schemaHash?: string;
   activatedAt?: ISODateString;
