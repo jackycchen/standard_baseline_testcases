@@ -8,6 +8,17 @@ import type { Api, ApiMethod } from "../domain/api.js";
 import type { ApiVersion } from "../domain/api-version.js";
 import type { Project } from "../domain/project.js";
 
+/**
+ * 原子创建结果。
+ *
+ * 仓储实现必须在同一个同步执行段内完成「查重 + 写入」，调用方据此把
+ * `DUPLICATE` 映射为业务冲突；不要把业务唯一性留在应用层做「先查后写」，
+ * 那会在并发下产生竞态窗口。
+ */
+export type CreateIfAbsentResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly reason: "DUPLICATE"; readonly existing: T };
+
 export interface ProjectRepository {
   create(project: Project): Promise<Project>;
   findById(id: string): Promise<Project | null>;
@@ -17,6 +28,11 @@ export interface ProjectRepository {
 
 export interface ApiRepository {
   create(api: Api): Promise<Api>;
+  /**
+   * 原子创建 Api：唯一键为 projectId + service（忽略大小写）+ method + pathPattern。
+   * 已存在同键实体时返回 `DUPLICATE`，不写入。
+   */
+  createIfAbsent(api: Api): Promise<CreateIfAbsentResult<Api>>;
   findById(id: string): Promise<Api | null>;
   findByProjectAndIdentity(
     projectId: string,
@@ -31,6 +47,11 @@ export interface ApiRepository {
 
 export interface ApiVersionRepository {
   create(version: ApiVersion): Promise<ApiVersion>;
+  /**
+   * 原子创建 ApiVersion：唯一键为 apiId + normalizeVersionLabel(versionLabel)。
+   * `v1`、`V1`、`1` 归一化为同一键；冲突时返回 `DUPLICATE`，不写入。
+   */
+  createIfAbsent(version: ApiVersion): Promise<CreateIfAbsentResult<ApiVersion>>;
   findById(id: string): Promise<ApiVersion | null>;
   findByApiAndLabel(apiId: string, versionLabel: string): Promise<ApiVersion | null>;
   listByApi(apiId: string): Promise<ApiVersion[]>;

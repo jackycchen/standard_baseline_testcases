@@ -13,6 +13,7 @@ import { normalizeVersionLabel } from "../../domain/version-rule.js";
 import type {
   ApiRepository,
   ApiVersionRepository,
+  CreateIfAbsentResult,
   ProjectRepository,
   Repositories,
 } from "../../app/repositories.js";
@@ -55,6 +56,28 @@ export class MemoryApiRepository implements ApiRepository {
     }
     this.store.set(api.id, clone(api));
     return clone(api);
+  }
+
+  /**
+   * 原子创建：查重与写入之间没有 await，因此同一事件循环 tick 内不会被
+   * 其它并发调用插入，避免「先查后写」的竞态。
+   */
+  async createIfAbsent(api: Api): Promise<CreateIfAbsentResult<Api>> {
+    const key = apiIdentityKey(api.service, api.method, api.pathPattern);
+    for (const existing of this.store.values()) {
+      if (
+        existing.projectId === api.projectId &&
+        apiIdentityKey(existing.service, existing.method, existing.pathPattern) === key
+      ) {
+        return { ok: false, reason: "DUPLICATE", existing: clone(existing) };
+      }
+    }
+
+    if (this.store.has(api.id)) {
+      throw new Error(`Api ${api.id} already exists`);
+    }
+    this.store.set(api.id, clone(api));
+    return { ok: true, value: clone(api) };
   }
 
   async findById(id: string): Promise<Api | null> {
@@ -112,6 +135,32 @@ export class MemoryApiVersionRepository implements ApiVersionRepository {
 
     this.store.set(version.id, clone(version));
     return clone(version);
+  }
+
+  /**
+   * 原子创建：查重与写入之间没有 await；`v1`、`V1`、`1` 归一化为同一键。
+   */
+  async createIfAbsent(version: ApiVersion): Promise<CreateIfAbsentResult<ApiVersion>> {
+    const normalized = normalizeVersionLabel(version.versionLabel);
+    for (const existing of this.store.values()) {
+      if (
+        existing.apiId === version.apiId &&
+        normalizeVersionLabel(existing.versionLabel) === normalized
+      ) {
+        return { ok: false, reason: "DUPLICATE", existing: clone(existing) };
+      }
+    }
+
+    if (this.store.has(version.id)) {
+      throw new Error(`ApiVersion ${version.id} already exists`);
+    }
+
+    if (version.isDefault) {
+      this.clearDefaults(version.apiId, null);
+    }
+
+    this.store.set(version.id, clone(version));
+    return { ok: true, value: clone(version) };
   }
 
   async findById(id: string): Promise<ApiVersion | null> {

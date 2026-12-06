@@ -129,22 +129,8 @@ export class ApiManagementService {
     await this.requireActiveProject(projectId);
     const normalized = validateCreateApiInput(input);
 
-    const existing = await this.apis.findByProjectAndIdentity(
-      projectId,
-      normalized.service,
-      normalized.method,
-      normalized.pathPattern,
-    );
-    if (existing !== null) {
-      throw new AppError(
-        "DUPLICATE_API",
-        `Api with the same service/method/pathPattern already exists: ${existing.id}`,
-        { projectId, apiId: existing.id },
-      );
-    }
-
     const now = this.clock.now();
-    return this.apis.create({
+    const result = await this.apis.createIfAbsent({
       id: this.ids.next("api"),
       projectId,
       name: normalized.name,
@@ -158,6 +144,16 @@ export class ApiManagementService {
       ...(normalized.owner === undefined ? {} : { owner: normalized.owner }),
       ...(normalized.module === undefined ? {} : { module: normalized.module }),
     });
+
+    if (!result.ok) {
+      throw new AppError(
+        "DUPLICATE_API",
+        `Api with the same service/method/pathPattern already exists: ${result.existing.id}`,
+        { projectId, apiId: result.existing.id },
+      );
+    }
+
+    return result.value;
   }
 
   async getApi(projectId: string, apiId: string): Promise<Api> {
@@ -216,8 +212,6 @@ export class ApiManagementService {
     const validated = validateCreateApiVersionInput(input);
     const { config, isDefault } = validated;
 
-    await this.assertLabelAvailable(apiId, config.versionLabel, null);
-
     if (config.previousVersionId !== undefined) {
       await this.assertPreviousVersion(apiId, config.previousVersionId, null);
     }
@@ -243,7 +237,16 @@ export class ApiManagementService {
         : { previousVersionId: config.previousVersionId }),
     };
 
-    return this.versions.create(version);
+    const result = await this.versions.createIfAbsent(version);
+    if (!result.ok) {
+      throw new AppError(
+        "DUPLICATE_VERSION",
+        `Api version label "${config.versionLabel}" is already used by ${result.existing.id}`,
+        { apiId, versionLabel: config.versionLabel, existingVersionId: result.existing.id },
+      );
+    }
+
+    return result.value;
   }
 
   async getVersion(projectId: string, apiId: string, versionId: string): Promise<ApiVersion> {
