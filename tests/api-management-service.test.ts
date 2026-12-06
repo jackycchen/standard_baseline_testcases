@@ -151,31 +151,26 @@ test("同一 Api 最多一个默认版本；设置新默认会清除旧默认", 
   const project = await seedProject(service);
   const api = await seedApi(service, project.id);
 
-  const v1 = await service.createVersion(
-    project.id,
-    api.id,
-    manualVersion("v1", { isDefault: true }),
-  );
-  const v2 = await service.createVersion(
-    project.id,
-    api.id,
-    manualVersion("v2", { isDefault: true }),
-  );
+  const v1 = await service.createVersion(project.id, api.id, manualVersion("v1"));
+  const v2 = await service.createVersion(project.id, api.id, manualVersion("v2"));
 
-  let versions = await service.listVersions(project.id, api.id);
-  assert.equal(versions.filter((version) => version.isDefault).length, 1);
-  assert.equal(versions.find((version) => version.isDefault)?.id, v2.id);
+  // 只有 ACTIVE/DEPRECATED 能成为默认版本，先把两个版本迁移到 ACTIVE。
+  await service.transitionVersion(project.id, api.id, v1.id, "ACTIVE");
+  await service.transitionVersion(project.id, api.id, v2.id, "ACTIVE");
 
-  const switched = await service.setDefaultVersion(project.id, api.id, v1.id);
+  const first = await service.setDefaultVersion(project.id, api.id, v1.id);
+  assert.equal(first.isDefault, true);
+
+  const switched = await service.setDefaultVersion(project.id, api.id, v2.id);
   assert.equal(switched.isDefault, true);
 
-  versions = await service.listVersions(project.id, api.id);
+  let versions = await service.listVersions(project.id, api.id);
   assert.deepEqual(
     versions.filter((version) => version.isDefault).map((version) => version.id),
-    [v1.id],
+    [v2.id],
   );
 
-  const cleared = await service.clearDefaultVersion(project.id, api.id, v1.id);
+  const cleared = await service.clearDefaultVersion(project.id, api.id, v2.id);
   assert.equal(cleared.isDefault, false);
   assert.equal((await service.listVersions(project.id, api.id)).some((v) => v.isDefault), false);
 });
@@ -215,13 +210,10 @@ test("RETIRED 自动清除默认版本，且不可再被设为默认", async () 
   const { service } = createHarness();
   const project = await seedProject(service);
   const api = await seedApi(service, project.id);
-  const version = await service.createVersion(
-    project.id,
-    api.id,
-    manualVersion("v1", { isDefault: true }),
-  );
+  const version = await service.createVersion(project.id, api.id, manualVersion("v1"));
 
   await service.transitionVersion(project.id, api.id, version.id, "ACTIVE");
+  await service.setDefaultVersion(project.id, api.id, version.id);
   await service.transitionVersion(project.id, api.id, version.id, "DEPRECATED");
   const retired = await service.transitionVersion(project.id, api.id, version.id, "RETIRED");
 
@@ -288,7 +280,7 @@ test("兼容性：非 UNKNOWN 必须提供同 Api 的 previousVersion", async ()
   );
 });
 
-test("版本更新：标签冲突、兼容性变更与默认标记", async () => {
+test("版本更新：DRAFT 可改配置，ACTIVE 后仅默认标记可变更", async () => {
   const { service } = createHarness();
   const project = await seedProject(service);
   const api = await seedApi(service, project.id);
@@ -300,19 +292,33 @@ test("版本更新：标签冲突、兼容性变更与默认标记", async () =>
     isAppError("DUPLICATE_VERSION"),
   );
 
+  // DRAFT 状态下允许修改版本配置。
   const updated = await service.updateVersion(project.id, api.id, v2.id, {
     versionLabel: "v2.1",
     compatibility: "COMPATIBLE",
     previousVersionId: v1.id,
-    isDefault: true,
   });
   assert.equal(updated.versionLabel, "v2.1");
   assert.equal(updated.compatibility, "COMPATIBLE");
   assert.equal(updated.previousVersionId, v1.id);
-  assert.equal(updated.isDefault, true);
 
-  const v1After = await service.getVersion(project.id, api.id, v1.id);
-  assert.equal(v1After.isDefault, false);
+  // DRAFT 不能成为默认版本（默认版本只能是 ACTIVE/DEPRECATED）。
+  await assert.rejects(
+    () => service.updateVersion(project.id, api.id, v2.id, { isDefault: true }),
+    isAppError("VERSION_NOT_DEFAULTABLE"),
+  );
+
+  await service.transitionVersion(project.id, api.id, v2.id, "ACTIVE");
+
+  // ACTIVE 后配置字段不可再修改，但默认标记仍可设置/清除。
+  await assert.rejects(
+    () => service.updateVersion(project.id, api.id, v2.id, { versionLabel: "v2.2" }),
+    isAppError("VERSION_NOT_EDITABLE"),
+  );
+
+  const defaulted = await service.updateVersion(project.id, api.id, v2.id, { isDefault: true });
+  assert.equal(defaulted.isDefault, true);
+  assert.equal((await service.getVersion(project.id, api.id, v1.id)).isDefault, false);
 
   const unset = await service.updateVersion(project.id, api.id, v2.id, { isDefault: false });
   assert.equal(unset.isDefault, false);
@@ -332,8 +338,9 @@ test("版本识别（应用层）：PATH 命中、默认回退、歧义、未识
     versionLabel: "v2",
     versionSource: "PATH",
     versionRegex: "v(\\d+)",
-    isDefault: true,
   });
+  await service.transitionVersion(project.id, api.id, v2.id, "ACTIVE");
+  await service.setDefaultVersion(project.id, api.id, v2.id);
 
   const resolved = await service.resolveVersion(project.id, api.id, {
     path: "/api/v2/order/create",

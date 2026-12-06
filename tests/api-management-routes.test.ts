@@ -191,7 +191,7 @@ test("Api REST：创建、重复冲突、更新、删除与跨项目 404", async
   }
 });
 
-test("ApiVersion REST：CRUD、默认版本、状态迁移与非法迁移", async () => {
+test("ApiVersion REST：DRAFT 可变、默认版本仅 ACTIVE/DEPRECATED、非法迁移", async () => {
   const app = buildServer();
   try {
     const project = await createProject(app);
@@ -200,10 +200,9 @@ test("ApiVersion REST：CRUD、默认版本、状态迁移与非法迁移", asyn
     const v1 = await createVersion(app, project.id, api.id, {
       versionLabel: "v1",
       versionSource: "MANUAL",
-      isDefault: true,
     });
     assert.equal(v1.status, "DRAFT");
-    assert.equal(v1.isDefault, true);
+    assert.equal(v1.isDefault, false);
     assert.equal(v1.compatibility, "UNKNOWN");
 
     const v2 = await createVersion(app, project.id, api.id, {
@@ -223,19 +222,23 @@ test("ApiVersion REST：CRUD、默认版本、状态迁移与非法迁移", asyn
     });
     assert.equal(detail.statusCode, 200);
 
+    // DRAFT 允许修改配置，但不允许成为默认版本。
     const patched = await app.inject({
       method: "PATCH",
       url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v2.id}`,
-      payload: { versionLabel: "v2.1", isDefault: true },
+      payload: { versionLabel: "v2.1" },
     });
     assert.equal(patched.statusCode, 200);
-    assert.equal((patched.json() as ApiVersion).isDefault, true);
+    assert.equal((patched.json() as ApiVersion).versionLabel, "v2.1");
 
-    const v1After = await app.inject({
-      method: "GET",
-      url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v1.id}`,
+    const draftDefault = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v2.id}`,
+      payload: { isDefault: true },
     });
-    assert.equal((v1After.json() as ApiVersion).isDefault, false);
+    assert.equal(draftDefault.statusCode, 409);
+    assert.equal(errorOf(draftDefault).code, "VERSION_NOT_DEFAULTABLE");
+    assert.equal(errorOf(draftDefault).numericCode, 40901);
 
     const activated = await app.inject({
       method: "POST",
@@ -244,6 +247,38 @@ test("ApiVersion REST：CRUD、默认版本、状态迁移与非法迁移", asyn
     });
     assert.equal(activated.statusCode, 200);
     assert.equal((activated.json() as ApiVersion).status, "ACTIVE");
+
+    // ACTIVE 后配置字段不可修改，但默认版本路径仍可用。
+    const nonEditable = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v2.id}`,
+      payload: { versionLabel: "v2.2" },
+    });
+    assert.equal(nonEditable.statusCode, 409);
+    assert.equal(errorOf(nonEditable).code, "VERSION_NOT_EDITABLE");
+    assert.equal(errorOf(nonEditable).numericCode, 40901);
+
+    const putDefault = await app.inject({
+      method: "PUT",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v2.id}/default`,
+    });
+    assert.equal(putDefault.statusCode, 200, putDefault.body);
+    assert.equal((putDefault.json() as ApiVersion).isDefault, true);
+
+    const v1After = await app.inject({
+      method: "GET",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v1.id}`,
+    });
+    assert.equal((v1After.json() as ApiVersion).isDefault, false);
+
+    // ACTIVE 仍允许通过 PATCH 清除默认标记（仅 isDefault 的补丁不算编辑）。
+    const unsetDefault = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v2.id}`,
+      payload: { isDefault: false },
+    });
+    assert.equal(unsetDefault.statusCode, 200, unsetDefault.body);
+    assert.equal((unsetDefault.json() as ApiVersion).isDefault, false);
 
     const illegal = await app.inject({
       method: "POST",
@@ -264,9 +299,17 @@ test("ApiVersion REST：CRUD、默认版本、状态迁移与非法迁移", asyn
     assert.equal(removeDefault.statusCode, 200);
     assert.equal((removeDefault.json() as ApiVersion).isDefault, false);
 
-    const deleted = await app.inject({
+    // ACTIVE 版本不可删除，DRAFT 版本可删除。
+    const blockedDelete = await app.inject({
       method: "DELETE",
       url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v2.id}`,
+    });
+    assert.equal(blockedDelete.statusCode, 409);
+    assert.equal(errorOf(blockedDelete).code, "VERSION_NOT_EDITABLE");
+
+    const deleted = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v1.id}`,
     });
     assert.equal(deleted.statusCode, 204);
   } finally {
@@ -320,7 +363,15 @@ test("版本识别 REST：PATH 命中、默认回退、歧义 40902、未识别 
       versionLabel: "v2",
       versionSource: "PATH",
       versionRegex: "v(\\d+)",
-      isDefault: true,
+    });
+    await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v2.id}/transitions`,
+      payload: { to: "ACTIVE" },
+    });
+    await app.inject({
+      method: "PUT",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/versions/${v2.id}/default`,
     });
 
     const resolved = await app.inject({

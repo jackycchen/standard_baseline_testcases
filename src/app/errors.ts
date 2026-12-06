@@ -43,6 +43,16 @@ export const ERROR_CATALOG = {
     numericCode: 40901,
     message: "Invalid ApiVersion status transition",
   },
+  VERSION_NOT_DEFAULTABLE: {
+    httpStatus: 409,
+    numericCode: 40901,
+    message: "Only ACTIVE or DEPRECATED Api versions can be the default version",
+  },
+  VERSION_NOT_EDITABLE: {
+    httpStatus: 409,
+    numericCode: 40901,
+    message: "Only DRAFT Api versions can be modified or deleted",
+  },
   VERSION_AMBIGUOUS: {
     httpStatus: 409,
     numericCode: 40902,
