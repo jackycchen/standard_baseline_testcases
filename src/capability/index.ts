@@ -1,5 +1,9 @@
 export * from "./types.js";
-export { versionResolver } from "./version-resolver/index.js";
+export {
+  resolveApiVersion,
+  type ObservedVersionMarker,
+  type VersionResolution,
+} from "./version-resolver/index.js";
 export { matchEngine } from "./match/index.js";
 export { diffEngine } from "./diff/index.js";
 export { authz } from "./authz/index.js";
