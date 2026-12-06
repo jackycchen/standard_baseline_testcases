@@ -396,6 +396,52 @@ test("版本识别 REST：PATH 命中、默认回退、歧义 40902、未识别 
   }
 });
 
+test("版本识别 REST：严格语义——部分标记未命中返回 40404 并带出 observed", async () => {
+  const app = buildServer();
+  try {
+    const project = await createProject(app);
+    const api = await createApi(app, project.id);
+
+    const v1 = await createVersion(app, project.id, api.id, {
+      versionLabel: "v1",
+      versionSource: "PATH",
+      versionRegex: "v(\\d+)",
+    });
+    await createVersion(app, project.id, api.id, {
+      versionLabel: "v2",
+      versionSource: "HEADER",
+      headerKey: "X-API-Version",
+    });
+
+    const partial = await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/resolve-version`,
+      payload: { path: "/v1/orders", headers: { "X-API-Version": "v9" } },
+    });
+    assert.equal(partial.statusCode, 404);
+    const partialError = errorOf(partial);
+    assert.equal(partialError.code, "VERSION_NOT_IDENTIFIED");
+    assert.equal(partialError.numericCode, 40404);
+    assert.deepEqual(partialError.details?.observed, [
+      { source: "PATH", value: "1" },
+      { source: "HEADER", value: "v9" },
+    ]);
+
+    // 两个标记命中同一版本 → 成功，不得判为冲突。
+    const sameVersion = await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${project.id}/apis/${api.id}/resolve-version`,
+      payload: { path: "/v1/orders", headers: { "X-API-Version": "1" } },
+    });
+    assert.equal(sameVersion.statusCode, 200, sameVersion.body);
+    const sameVersionBody = sameVersion.json() as { matchedBy: string; version: ApiVersion };
+    assert.equal(sameVersionBody.matchedBy, "PATH");
+    assert.equal(sameVersionBody.version.id, v1.id);
+  } finally {
+    await app.close();
+  }
+});
+
 test("版本识别 REST：缺少 path 的请求被 Schema 拒绝并返回 40001", async () => {
   const app = buildServer();
   try {
