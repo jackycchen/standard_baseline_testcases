@@ -190,12 +190,17 @@ interface BlobStore {
 | `PROJECT_ARCHIVED` | — | 409 | 项目已归档，拒绝写操作 |
 | `API_NOT_FOUND` | 40401 | 404 | 接口不存在或不属于该项目 |
 | `API_VERSION_NOT_FOUND` | 40404 | 404 | 版本不存在 |
-| `VERSION_NOT_IDENTIFIED` | 40404 | 404 | 请求未携带版本标记且无默认版本，或标记无匹配 |
+| `VERSION_NOT_IDENTIFIED` | 40404 | 404 | 显式标记未命中：存在未命中的标记（即使另一个标记命中了唯一版本），或所有标记均无匹配；以及请求未携带标记且无默认版本 |
 | `VERSION_RETIRED` | 40405 | 404 | 版本已下线（RETIRED） |
 | `DUPLICATE_API` / `DUPLICATE_VERSION` / `INVALID_STATUS_TRANSITION` | 40901 | 409 | 版本/接口冲突、非法状态迁移 |
 | `VERSION_AMBIGUOUS` | 40902 | 409 | 多个版本同时命中，需显式指定 |
 
 > 版本标签按「去空白 + 去数字前 v 前缀 + 小写」归一化，因此 `v2`、`V2`、`2` 视为同一版本。
+> 版本识别采用严格冲突语义：请求中出现的每个显式标记都必须命中同一个版本才算识别成功。
+> 同一版本被多个标记命中（如 `path=/v1/...` + `X-API-Version: 1`）返回成功；只要有一个标记未命中
+> （包括「一个标记命中唯一版本、另一个标记未命中」以及「所有标记都未命中」），都返回
+> `VERSION_NOT_IDENTIFIED`；多个标记命中不同版本则返回 `VERSION_AMBIGUOUS`。请求中不存在的
+> 识别字段不会计入标记，只有完全未携带任何标记时才回退默认版本。
 > 兼容性为 `COMPATIBLE`/`BREAKING` 时必须声明同 Api 的 `previousVersionId`；`RETIRED` 会自动清除默认版本。
 
 ## 本地命令
