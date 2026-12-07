@@ -28,6 +28,7 @@ import {
   TEST_CASE_PROVENANCE_SOURCES,
 } from "./test-case.js";
 import { DomainValidationError } from "./errors.js";
+import { canonicalJsonStringify } from "./test-case-version.js";
 
 export const CASE_NAME_MAX_LENGTH = 128;
 export const CASE_DESCRIPTION_MAX_LENGTH = 1000;
@@ -82,6 +83,10 @@ export function validateCreateTestCaseInput(input: CreateTestCaseInput): TestCas
  *
  * `undefined` 表示保留原值，`null` 只用于 description / owner 的清空语义。
  * 返回值是完整内容，应用层据此追加新的不可变版本。
+ *
+ * provenance 是创建期审计元数据（PRD F-059），合并时始终沿用既有值；
+ * 应用层会先行校验显式传入的 provenance，并给出稳定的
+ * CASE_PROVENANCE_IMMUTABLE 错误，而不是静默忽略。
  */
 export function mergeTestCaseContent(
   existing: TestCase,
@@ -102,7 +107,7 @@ export function mergeTestCaseContent(
       priority: input.priority ?? existing.priority,
       tags: input.tags ?? existing.tags,
       owner: input.owner !== undefined ? input.owner : existing.owner ?? null,
-      provenance: input.provenance ?? existing.provenance,
+      provenance: existing.provenance,
     },
     issues,
   );
@@ -112,6 +117,35 @@ export function mergeTestCaseContent(
   }
 
   return content;
+}
+
+/**
+ * 规范化单个 provenance 值（PATCH 的 provenance 校验入口）。
+ *
+ * 与创建路径共用同一套规则，包括 F-059 / F-060 的 source 条件必填。
+ */
+export function normalizeTestCaseProvenance(raw: unknown): TestCaseProvenance {
+  const issues: string[] = [];
+  const provenance = normalizeProvenance(raw, issues);
+
+  if (issues.length > 0) {
+    throw new DomainValidationError(issues);
+  }
+
+  return provenance;
+}
+
+/**
+ * provenance 深比较：键顺序无关，用于「创建后不可变」校验。
+ *
+ * 只允许把既有 provenance 原样带回；任何字段差异（含 source/createdBy/
+ * clonedFrom/agentId）都视为改写。
+ */
+export function testCaseProvenanceEquals(
+  left: TestCaseProvenance,
+  right: TestCaseProvenance,
+): boolean {
+  return canonicalJsonStringify(left) === canonicalJsonStringify(right);
 }
 
 /** 废弃原因必填（F-055）；空白字符串与缺失同样处理。 */
@@ -293,7 +327,9 @@ function normalizeStringRecord(
   }
 
   const requireTokenNames = options.requireTokenNames ?? true;
-  const normalized: Record<string, string> = {};
+  // 用无原型对象 + defineProperty 写入：键名 "__proto__" 必须作为普通自有
+  // 可枚举属性保留（参与哈希与响应输出），而不是触发原型 setter 被静默丢弃。
+  const normalized = Object.create(null) as Record<string, string>;
   for (const [rawKey, rawValue] of Object.entries(raw)) {
     const key = rawKey.trim();
     if (key.length === 0) {
@@ -316,7 +352,12 @@ function normalizeStringRecord(
       issues.push(`${field} values must be at most ${CASE_HEADER_VALUE_MAX_LENGTH} characters`);
       continue;
     }
-    normalized[key] = rawValue;
+    Object.defineProperty(normalized, key, {
+      value: rawValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
 
   return normalized;
@@ -615,6 +656,15 @@ function normalizeProvenance(raw: unknown, issues: string[]): TestCaseProvenance
       );
       clonedFrom = { caseId, versionId };
     }
+  }
+
+  // F-060：跨版本克隆必须能追溯到来源用例与来源版本。
+  if (source === "clone" && raw.clonedFrom === undefined) {
+    issues.push("provenance.clonedFrom is required when provenance.source is clone");
+  }
+  // F-059：Agent 产物必须能追溯到具体 agentId。
+  if (source === "agent" && agentId === undefined) {
+    issues.push("provenance.agentId is required when provenance.source is agent");
   }
 
   return {

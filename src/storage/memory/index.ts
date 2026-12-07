@@ -15,7 +15,10 @@ import { normalizeVersionLabel } from "../../domain/version-rule.js";
 import type {
   ApiRepository,
   ApiVersionRepository,
+  AppendTestCaseVersionInput,
+  AppendTestCaseVersionResult,
   CreateIfAbsentResult,
+  CreatedTestCaseWithVersion,
   ProjectRepository,
   Repositories,
   TestCaseRepository,
@@ -249,12 +252,81 @@ export class MemoryApiVersionRepository implements ApiVersionRepository {
 export class MemoryTestCaseRepository implements TestCaseRepository {
   private readonly store = new Map<string, TestCase>();
 
+  constructor(private readonly versions: MemoryTestCaseVersionRepository) {}
+
   async create(testCase: TestCase): Promise<TestCase> {
     if (this.store.has(testCase.id)) {
       throw new Error(`TestCase ${testCase.id} already exists`);
     }
     this.store.set(testCase.id, clone(testCase));
     return clone(testCase);
+  }
+
+  /**
+   * 原子创建用例与首个版本。
+   *
+   * 内存边界：整个方法体在同一个同步段内完成「用例查重 → 版本写入 → 用例写入」，
+   * 任一步失败前都不会产生对外可见的部分写入，因此不存在孤儿版本。
+   * PostgreSQL 实现应在单个事务中先 INSERT test_case_version 再 INSERT test_case，
+   * 依赖 (case_id, version_no) 唯一约束兜底并发。
+   */
+  async createWithInitialVersion(
+    testCase: TestCase,
+    version: NewTestCaseVersion,
+  ): Promise<CreatedTestCaseWithVersion> {
+    if (this.store.has(testCase.id)) {
+      throw new Error(`TestCase ${testCase.id} already exists`);
+    }
+    if (testCase.currentVersionId !== version.id || version.caseId !== testCase.id) {
+      throw new Error(
+        `TestCase ${testCase.id} initial version ${version.id} does not match currentVersionId`,
+      );
+    }
+
+    // 版本写入先于用例写入，但两者之间没有 await；后续用例写入的 key 已校验，
+    // 不会失败，因此外部永远看不到「有版本、无用例」的中间态。
+    const storedVersion = this.versions.appendNextInTransaction(version);
+    this.store.set(testCase.id, clone(testCase));
+    return { testCase: clone(testCase), version: clone(storedVersion) };
+  }
+
+  /**
+   * CAS 原子追加版本并推进 currentVersionId。
+   *
+   * 内存边界：CAS 校验、版本号分配、两处写入在同一同步段完成。并发调用中
+   * 只有一个能把 expectedCurrentVersionId 匹配成功；其余返回 VERSION_CONFLICT，
+   * 由应用层重新读取后重试，最终 currentVersionId 始终指向链尾。
+   */
+  async appendVersionAndUpdate(
+    input: AppendTestCaseVersionInput,
+  ): Promise<AppendTestCaseVersionResult> {
+    const current = this.store.get(input.testCase.id);
+    if (current === undefined) {
+      throw new Error(`TestCase ${input.testCase.id} does not exist`);
+    }
+    if (current.currentVersionId !== input.expectedCurrentVersionId) {
+      return {
+        ok: false,
+        reason: "VERSION_CONFLICT",
+        currentVersionId: current.currentVersionId ?? null,
+      };
+    }
+    if (
+      input.testCase.currentVersionId !== input.version.id ||
+      input.version.caseId !== input.testCase.id
+    ) {
+      throw new Error(
+        `TestCase ${input.testCase.id} next version ${input.version.id} does not match currentVersionId`,
+      );
+    }
+
+    const storedVersion = this.versions.appendNextInTransaction(input.version);
+    this.store.set(input.testCase.id, clone(input.testCase));
+    return {
+      ok: true,
+      testCase: clone(input.testCase),
+      version: clone(storedVersion),
+    };
   }
 
   async findById(id: string): Promise<TestCase | null> {
@@ -286,6 +358,18 @@ export class MemoryTestCaseVersionRepository implements TestCaseVersionRepositor
    * tick 内不会被其它并发调用插入；版本一旦写入不再提供修改入口。
    */
   async appendNext(version: NewTestCaseVersion): Promise<TestCaseVersion> {
+    return clone(this.appendNextInTransaction(version));
+  }
+
+  /**
+   * 同步追加，仅供 MemoryTestCaseRepository 的原子写方法在同一个同步段内
+   * 组合「校验 currentVersionId / 分配版本号 / 写版本 / 写用例」。
+   *
+   * 这是内存实现的边界方案：单进程、单事件循环 tick 内不会被打断。
+   * PostgreSQL 实现应改为单事务 + `SELECT ... FOR UPDATE`（或唯一约束冲突
+   * 重试），语义等价但跨进程安全。
+   */
+  appendNextInTransaction(version: NewTestCaseVersion): TestCaseVersion {
     if (this.store.has(version.id)) {
       throw new Error(`TestCaseVersion ${version.id} already exists`);
     }
@@ -340,12 +424,15 @@ export class MemoryTestCaseVersionRepository implements TestCaseVersionRepositor
 export function createMemoryRepositories(
   now: () => ISODateString = () => new Date().toISOString(),
 ): Repositories {
+  // 用例仓储的原子写方法需要在同一同步段内组合版本存储，
+  // 因此两个仓储共享同一个版本实例（对应 PostgreSQL 中的同一事务）。
+  const testCaseVersions = new MemoryTestCaseVersionRepository();
   return {
     projects: new MemoryProjectRepository(),
     apis: new MemoryApiRepository(),
     versions: new MemoryApiVersionRepository(now),
-    testCases: new MemoryTestCaseRepository(),
-    testCaseVersions: new MemoryTestCaseVersionRepository(),
+    testCases: new MemoryTestCaseRepository(testCaseVersions),
+    testCaseVersions,
   };
 }
 

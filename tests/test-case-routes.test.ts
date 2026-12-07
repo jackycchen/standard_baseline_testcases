@@ -324,6 +324,144 @@ test("用例 REST：apiVersionId 校验与跨版本 CASE_NOT_FOUND", async () =>
   }
 });
 
+test("用例 REST：RETIRED 版本拒绝写操作，读操作仍可用（40405）", async () => {
+  const app = buildServer();
+  try {
+    const seedValue = await seed(app);
+    const created = await createCase(app, seedValue);
+    const transitionsUrl = `/api/v1/projects/${seedValue.project.id}/apis/${seedValue.api.id}/versions/${seedValue.version.id}/transitions`;
+
+    for (const to of ["ACTIVE", "DEPRECATED", "RETIRED"] as const) {
+      const response = await invoke(app, "POST", transitionsUrl, { to });
+      assert.equal(response.statusCode, 200, response.body);
+    }
+
+    const expectRetired = (response: { statusCode: number; json: () => unknown }): void => {
+      assert.equal(response.statusCode, 404);
+      assert.equal(errorOf(response).code, "VERSION_RETIRED");
+      assert.equal(errorOf(response).numericCode, 40405);
+    };
+
+    expectRetired(await invoke(app, "POST", seedValue.casesUrl, casePayload()));
+    expectRetired(
+      await invoke(app, "PATCH", `${seedValue.casesUrl}/${created.id}`, { name: "下线后改名" }),
+    );
+    expectRetired(
+      await invoke(app, "POST", `${seedValue.casesUrl}/${created.id}/submit-for-review`),
+    );
+    expectRetired(await invoke(app, "POST", `${seedValue.casesUrl}/${created.id}/accept`));
+    expectRetired(
+      await invoke(app, "POST", `${seedValue.casesUrl}/${created.id}/deprecate`, {
+        reason: "版本下线",
+      }),
+    );
+
+    const list = await invoke(app, "GET", seedValue.casesUrl);
+    assert.equal(list.statusCode, 200);
+    assert.equal((list.json() as { items: TestCase[] }).items.length, 1);
+
+    const detail = await invoke(app, "GET", `${seedValue.casesUrl}/${created.id}`);
+    assert.equal(detail.statusCode, 200);
+    assert.equal((detail.json() as CaseDetail).status, "DRAFT");
+  } finally {
+    await app.close();
+  }
+});
+
+test("用例 REST：PATCH provenance 只允许原样带回，改写返回 40901", async () => {
+  const app = buildServer();
+  try {
+    const seedValue = await seed(app);
+    const created = await createCase(app, seedValue);
+    const caseUrl = `${seedValue.casesUrl}/${created.id}`;
+
+    const unchanged = await invoke(app, "PATCH", caseUrl, {
+      name: "正常创建订单（改）",
+      provenance: { createdBy: "alice", source: "manual" },
+    });
+    assert.equal(unchanged.statusCode, 200, unchanged.body);
+    const unchangedBody = unchanged.json() as CaseDetail;
+    assert.equal(unchangedBody.currentVersion.versionNo, 2);
+    assert.equal(unchangedBody.provenance.createdBy, "alice");
+
+    const changedBy = await invoke(app, "PATCH", caseUrl, {
+      provenance: { source: "manual", createdBy: "mallory" },
+    });
+    assert.equal(changedBy.statusCode, 409);
+    assert.equal(errorOf(changedBy).code, "CASE_PROVENANCE_IMMUTABLE");
+    assert.equal(errorOf(changedBy).numericCode, 40901);
+
+    const changedSource = await invoke(app, "PATCH", caseUrl, {
+      provenance: { source: "agent", createdBy: "alice", agentId: "evil-agent" },
+    });
+    assert.equal(changedSource.statusCode, 409);
+    assert.equal(errorOf(changedSource).code, "CASE_PROVENANCE_IMMUTABLE");
+    assert.equal(errorOf(changedSource).numericCode, 40901);
+
+    const after = await invoke(app, "GET", caseUrl);
+    assert.equal((after.json() as CaseDetail).provenance.createdBy, "alice");
+    assert.equal((after.json() as CaseDetail).provenance.source, "manual");
+
+    const versions = await invoke(app, "GET", `${caseUrl}/versions`);
+    assert.equal((versions.json() as { items: TestCaseVersion[] }).items.length, 2);
+  } finally {
+    await app.close();
+  }
+});
+
+test("用例 REST：clone/agent provenance 条件必填", async () => {
+  const app = buildServer();
+  try {
+    const seedValue = await seed(app);
+
+    const cloneMissing = await invoke(app, "POST", seedValue.casesUrl, {
+      ...casePayload(),
+      provenance: { source: "clone", createdBy: "alice" },
+    });
+    assert.equal(cloneMissing.statusCode, 400);
+    assert.equal(errorOf(cloneMissing).code, "VALIDATION_ERROR");
+    assert.equal(errorOf(cloneMissing).numericCode, 40001);
+    assert.match(
+      (errorOf(cloneMissing).details?.issues as string[]).join("\n"),
+      /provenance\.clonedFrom is required when provenance\.source is clone/,
+    );
+
+    const agentMissing = await invoke(app, "POST", seedValue.casesUrl, {
+      ...casePayload(),
+      provenance: { source: "agent", createdBy: "t09-agent" },
+    });
+    assert.equal(agentMissing.statusCode, 400);
+    assert.equal(errorOf(agentMissing).code, "VALIDATION_ERROR");
+    assert.match(
+      (errorOf(agentMissing).details?.issues as string[]).join("\n"),
+      /provenance\.agentId is required when provenance\.source is agent/,
+    );
+
+    const cloneOk = await invoke(app, "POST", seedValue.casesUrl, {
+      ...casePayload(),
+      provenance: {
+        source: "clone",
+        createdBy: "alice",
+        clonedFrom: { caseId: "case_source", versionId: "casever_source" },
+      },
+    });
+    assert.equal(cloneOk.statusCode, 201, cloneOk.body);
+    assert.deepEqual((cloneOk.json() as CaseDetail).provenance.clonedFrom, {
+      caseId: "case_source",
+      versionId: "casever_source",
+    });
+
+    const agentOk = await invoke(app, "POST", seedValue.casesUrl, {
+      ...casePayload(),
+      provenance: { source: "agent", createdBy: "t09-agent", agentId: "case-writer" },
+    });
+    assert.equal(agentOk.statusCode, 201, agentOk.body);
+    assert.equal((agentOk.json() as CaseDetail).provenance.agentId, "case-writer");
+  } finally {
+    await app.close();
+  }
+});
+
 test("用例 REST：请求 Schema 校验与归档项目拒绝写操作", async () => {
   const app = buildServer();
   try {

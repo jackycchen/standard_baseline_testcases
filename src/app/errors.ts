@@ -78,6 +78,21 @@ export const ERROR_CATALOG = {
     numericCode: 40001,
     message: "A reason is required to deprecate a test case",
   },
+  /**
+   * provenance 在创建后只读（PRD 9.4 F-059 审计可信度）：
+   * 改写 source/createdBy/clonedFrom/agentId 会破坏来源追溯，因此显式拒绝。
+   */
+  CASE_PROVENANCE_IMMUTABLE: {
+    httpStatus: 409,
+    numericCode: 40901,
+    message: "Test case provenance is immutable after creation",
+  },
+  /** 并发更新在有限重试后仍然冲突；客户端应以最新版本重试。 */
+  CASE_UPDATE_CONFLICT: {
+    httpStatus: 409,
+    numericCode: 40901,
+    message: "Test case was modified concurrently; please retry",
+  },
   INTERNAL_ERROR: { httpStatus: 500, numericCode: 50001, message: "Internal server error" },
 } as const satisfies Record<string, ErrorDefinition>;
 
