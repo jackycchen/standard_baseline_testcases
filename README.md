@@ -225,6 +225,8 @@ interface BlobStore {
 | `CASE_NOT_EDITABLE` | 40901 | 409 | 待评审/已废弃用例不可编辑 |
 | `INVALID_CASE_TRANSITION` | 40901 | 409 | 非法用例状态迁移，`details` 含 `from` / `to` / `allowed` |
 | `CASE_DEPRECATION_REASON_REQUIRED` | 40001 | 400 | 废弃用例时原因为空 |
+| `CASE_PROVENANCE_IMMUTABLE` | 40901 | 409 | `provenance` 创建后只读：PATCH 原样带回可通过，改写 `source`/`createdBy`/`clonedFrom`/`agentId` 被拒绝 |
+| `CASE_UPDATE_CONFLICT` | 40901 | 409 | 并发修改在有限次 CAS 重试后仍冲突，需基于最新版本重试 |
 
 > 版本标签按「去空白 + 去数字前 v 前缀 + 小写」归一化，因此 `v2`、`V2`、`2` 视为同一版本。
 > 版本识别采用严格冲突语义：请求中出现的每个显式标记都必须命中同一个版本才算识别成功。
@@ -239,6 +241,11 @@ interface BlobStore {
 > 只有 `DRAFT` 版本允许 `PATCH` 与 `DELETE`；`ACTIVE`/`DEPRECATED`/`RETIRED` 返回
 > `VERSION_NOT_EDITABLE`。状态迁移、设默认/取消默认不受可变性限制（默认变更优先遵循
 > 默认版本规则：RETIRED 返回 `VERSION_RETIRED`，DRAFT 返回 `VERSION_NOT_DEFAULTABLE`）。
+> 归属 `RETIRED` 版本的标准用例集归档只读：`create`/`update`/`submit`/`accept`/`deprecate`
+> 返回 `VERSION_RETIRED`（40405），`get`/`list` 读路径不受影响。
+> `TestCase.provenance` 创建后只读（F-059 审计可信度）；`source` 为 `clone` 时
+> `clonedFrom.caseId`/`clonedFrom.versionId` 必填，为 `agent` 时 `agentId` 必填。
+> 用例内容与版本追加通过 CAS 端口原子写入，并发冲突有限重试后返回 `CASE_UPDATE_CONFLICT`。
 
 ## 本地命令
 

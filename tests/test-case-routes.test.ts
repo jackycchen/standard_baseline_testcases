@@ -3,9 +3,11 @@ import test from "node:test";
 
 import type { FastifyInstance } from "fastify";
 
+import { ApiManagementService, TestCaseService } from "../src/app/index.js";
 import type { Api, ApiVersion, Project } from "../src/domain/index.js";
 import type { TestCase, TestCaseVersion } from "../src/domain/index.js";
 import { buildServer, type ApiErrorBody } from "../src/server.js";
+import { createMemoryRepositories } from "../src/storage/index.js";
 
 interface CaseDetail extends TestCase {
   currentVersion: TestCaseVersion;
@@ -502,6 +504,83 @@ test("用例 REST：请求 Schema 校验与归档项目拒绝写操作", async (
 
     const readable = await invoke(app, "GET", seedValue.casesUrl);
     assert.equal(readable.statusCode, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+test("用例 REST：入参 __proto__ 被拒绝，出参 __proto__ 键保留且无原型污染", async () => {
+  // 注入共享仓储的应用服务：用服务层直接构造含 __proto__ 自有键的用例，
+  // 再经 REST 读取，验证响应 JSON 序列化不会丢键；同时验证入参 JSON
+  // 解析器（secure-json-parse）会拒绝 __proto__，构成第一道防线。
+  const repositories = createMemoryRepositories();
+  const apiManagement = new ApiManagementService(repositories);
+  const testCases = new TestCaseService(repositories);
+  const app = buildServer({ deps: { apiManagement, testCase: testCases } });
+  try {
+    const project = await apiManagement.createProject({ name: "原型测试" });
+    const api = await apiManagement.createApi(project.id, {
+      name: "创建订单",
+      service: "order-service",
+      method: "POST",
+      pathPattern: "/order/create",
+    });
+    const version = await apiManagement.createVersion(project.id, api.id, {
+      versionLabel: "v1",
+      versionSource: "MANUAL",
+    });
+    const casesUrl = `/api/v1/projects/${project.id}/apis/${api.id}/versions/${version.id}/cases`;
+
+    // HTTP 入参是 JSON，JSON.parse 会创建真正的自有 __proto__ 数据键。
+    const rejected = await invoke(app, "POST", casesUrl, {
+      ...casePayload(),
+      request: {
+        method: "POST",
+        path: "/order/create",
+        headers: JSON.parse('{"__proto__":"evil"}'),
+      },
+    });
+    assert.equal(rejected.statusCode, 400);
+    assert.equal(errorOf(rejected).code, "VALIDATION_ERROR");
+
+    // 服务层写入（等价于内部来源）保留 __proto__ 自有键，REST 读取须原样返回。
+    const created = await testCases.createCase(
+      { projectId: project.id, apiId: api.id, apiVersionId: version.id },
+      {
+        name: "正常创建订单",
+        request: {
+          method: "POST",
+          path: "/order/create",
+          headers: JSON.parse('{"__proto__":"req-proto","X-Trace":"req"}'),
+          query: JSON.parse('{"__proto__":"q-proto"}'),
+          body: JSON.parse('{"__proto__":{"polluted":true},"ok":1}'),
+        },
+        expectedResponse: {
+          statusCode: 200,
+          headers: JSON.parse('{"__proto__":"resp-proto","X-Trace":"resp"}'),
+          body: JSON.parse('{"__proto__":{"polluted":true},"ok":true}'),
+        },
+        provenance: { source: "manual", createdBy: "alice" },
+      },
+    );
+
+    const detailResponse = await invoke(app, "GET", `${casesUrl}/${created.id}`);
+    assert.equal(detailResponse.statusCode, 200, detailResponse.body);
+    const detail = detailResponse.json() as CaseDetail;
+
+    assert.ok(Object.hasOwn(detail.request.headers!, "__proto__"));
+    assert.equal(detail.request.headers!["__proto__"], "req-proto");
+    assert.ok(Object.hasOwn(detail.request.query!, "__proto__"));
+    assert.equal(detail.request.query!["__proto__"], "q-proto");
+    assert.ok(Object.hasOwn(detail.request.body as object, "__proto__"));
+    assert.ok(Object.hasOwn(detail.expectedResponse.headers!, "__proto__"));
+    assert.equal(detail.expectedResponse.headers!["__proto__"], "resp-proto");
+    assert.ok(Object.hasOwn(detail.expectedResponse.body as object, "__proto__"));
+    assert.equal(Object.getPrototypeOf(detail.expectedResponse.headers), Object.prototype);
+
+    // 响应 JSON 解析后不得污染全局原型。
+    assert.equal(({} as Record<string, unknown>)["polluted"], undefined);
+    assert.equal(Object.hasOwn(Object.prototype, "polluted"), false);
   } finally {
     await app.close();
   }

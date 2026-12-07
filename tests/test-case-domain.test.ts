@@ -293,10 +293,23 @@ test("canonicalize 保留 __proto__ 自有键，且不改变原型链", () => {
   const headersA = JSON.parse('{"__proto__":"proto-value","Content-Type":"application/json"}');
   const headersB = JSON.parse('{"Content-Type":"application/json","__proto__":"proto-value"}');
   const queryA = JSON.parse('{"__proto__":"q"}');
+  // response.headers 走同一条 normalizeStringRecord 路径，也必须保留该键。
+  const responseHeadersA = JSON.parse(
+    '{"__proto__":"resp-proto","Content-Type":"application/json"}',
+  );
+  const responseHeadersB = JSON.parse(
+    '{"Content-Type":"application/json","__proto__":"resp-proto"}',
+  );
 
   const first = validateCreateTestCaseInput(
     validInput({
       request: { method: "POST", path: "/order/create", headers: headersA, query: queryA, body: bodyA },
+      expectedResponse: {
+        statusCode: 200,
+        headers: responseHeadersA,
+        body: { orderId: "${IGNORE}", status: "CREATED" },
+        maxLatencyMs: 800,
+      },
     }),
   );
   const second = validateCreateTestCaseInput(
@@ -308,6 +321,12 @@ test("canonicalize 保留 __proto__ 自有键，且不改变原型链", () => {
         query: JSON.parse('{"__proto__":"q"}'),
         body: bodyB,
       },
+      expectedResponse: {
+        statusCode: 200,
+        headers: responseHeadersB,
+        body: { orderId: "${IGNORE}", status: "CREATED" },
+        maxLatencyMs: 800,
+      },
     }),
   );
 
@@ -316,17 +335,24 @@ test("canonicalize 保留 __proto__ 自有键，且不改变原型链", () => {
   assert.equal(first.request.headers!["__proto__"], "proto-value");
   assert.ok(Object.hasOwn(first.request.query!, "__proto__"));
   assert.equal(first.request.query!["__proto__"], "q");
+  assert.ok(Object.hasOwn(first.expectedResponse.headers!, "__proto__"));
+  assert.equal(first.expectedResponse.headers!["__proto__"], "resp-proto");
   assert.equal(Object.getPrototypeOf(first.request.headers), null);
+  assert.equal(Object.getPrototypeOf(first.expectedResponse.headers), null);
 
   // 规范化输出参与哈希与序列化，__proto__ 键不会丢失。
   const canonical = canonicalTestCaseContent(first);
   assert.ok(canonical.includes('"__proto__"'));
   const roundTripped = JSON.parse(canonical) as {
     request: { headers: Record<string, unknown>; body: Record<string, unknown> };
+    expectedResponse: { headers: Record<string, unknown> };
   };
   assert.ok(Object.hasOwn(roundTripped.request.headers, "__proto__"));
   assert.ok(Object.hasOwn(roundTripped.request.body, "__proto__"));
+  assert.ok(Object.hasOwn(roundTripped.expectedResponse.headers, "__proto__"));
+  assert.equal(roundTripped.expectedResponse.headers["__proto__"], "resp-proto");
   assert.equal(Object.getPrototypeOf(roundTripped.request.headers), Object.prototype);
+  assert.equal(Object.getPrototypeOf(roundTripped.expectedResponse.headers), Object.prototype);
 
   // 键顺序不影响 canonical hash。
   assert.equal(canonicalTestCaseContent(first), canonicalTestCaseContent(second));
