@@ -3,6 +3,8 @@ export {
   MemoryApiRepository,
   MemoryApiVersionRepository,
   MemoryProjectRepository,
+  MemoryTestCaseRepository,
+  MemoryTestCaseVersionRepository,
   createMemoryRepositories,
 } from "./memory/index.js";
 export { pgStorage } from "./pg/index.js";

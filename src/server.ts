@@ -7,9 +7,14 @@
  */
 import fastify, { type FastifyInstance, type FastifyServerOptions } from "fastify";
 
-import { registerApiManagementRoutes, registerErrorHandling } from "./access/http/index.js";
+import {
+  registerApiManagementRoutes,
+  registerErrorHandling,
+  registerTestCaseRoutes,
+} from "./access/http/index.js";
 import type { ApiErrorBody } from "./access/http/errors.js";
 import { ApiManagementService } from "./app/api-management.js";
+import { TestCaseService } from "./app/testcase.js";
 import { buildErrorBody } from "./access/http/errors.js";
 import { createMemoryRepositories } from "./storage/memory/index.js";
 import { APP_VERSION } from "./version.js";
@@ -23,6 +28,7 @@ export interface HealthResponse {
 
 export interface ServerDependencies {
   apiManagement?: ApiManagementService;
+  testCase?: TestCaseService;
 }
 
 export interface BuildServerOptions {
@@ -39,7 +45,12 @@ export function createInMemoryApiManagementService(): ApiManagementService {
 
 export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
   const app = fastify({ logger: options.logger ?? false });
-  const apiManagement = options.deps?.apiManagement ?? createInMemoryApiManagementService();
+
+  // 默认共享同一组内存仓储，使通过接口管理路由创建的 ApiVersion
+  // 可以被用例路由直接引用。
+  const repositories = createMemoryRepositories();
+  const apiManagement = options.deps?.apiManagement ?? new ApiManagementService(repositories);
+  const testCase = options.deps?.testCase ?? new TestCaseService(repositories);
 
   registerErrorHandling(app);
 
@@ -48,6 +59,7 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
   });
 
   registerApiManagementRoutes(app, apiManagement);
+  registerTestCaseRoutes(app, testCase);
 
   app.setNotFoundHandler((request, reply) => {
     const body: ApiErrorBody = buildErrorBody("NOT_FOUND", "Route not found", request.url);

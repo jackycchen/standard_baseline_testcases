@@ -58,6 +58,26 @@ export const ERROR_CATALOG = {
     numericCode: 40902,
     message: "Api version is ambiguous; please specify the version explicitly",
   },
+  CASE_NOT_FOUND: {
+    httpStatus: 404,
+    numericCode: 40403,
+    message: "Test case not found",
+  },
+  CASE_NOT_EDITABLE: {
+    httpStatus: 409,
+    numericCode: 40901,
+    message: "Only DRAFT or ADOPTED test cases can be modified",
+  },
+  INVALID_CASE_TRANSITION: {
+    httpStatus: 409,
+    numericCode: 40901,
+    message: "Invalid TestCase status transition",
+  },
+  CASE_DEPRECATION_REASON_REQUIRED: {
+    httpStatus: 400,
+    numericCode: 40001,
+    message: "A reason is required to deprecate a test case",
+  },
   INTERNAL_ERROR: { httpStatus: 500, numericCode: 50001, message: "Internal server error" },
 } as const satisfies Record<string, ErrorDefinition>;
 
