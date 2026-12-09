@@ -32,10 +32,10 @@
 本项目采用仓库根目录 `LICENSE` 中所列的许可条款。
 # 圭臬 CanonAPI 接口标准测试集与基线回归平台
 
-> **当前状态：首个 P0 垂直切片。** 已实现项目、接口（Api）与接口版本（ApiVersion）
-> 的最小管理能力：领域校验、状态机、单默认版本、兼容性声明、PATH/HEADER/QUERY 版本识别，
-> 以及基于内存仓储的 REST API。录制导入、用例、基线、执行、差异、MCP、前端与数据库迁移
-> 仍由后续 Work 实现。
+> **当前状态：第二个 P0 垂直切片。** 已实现项目、接口（Api）、接口版本（ApiVersion）
+> 与标准测试用例（TestCase）的最小管理能力：领域校验、状态机、单默认版本、兼容性声明、
+> PATH/HEADER/QUERY 版本识别、不可变用例版本与评审/采纳/废弃流转，以及基于内存仓储的
+> REST API。录制导入、基线、执行、差异、MCP、前端与数据库迁移仍由后续 Work 实现。
 
 ## 技术栈
 
@@ -96,7 +96,7 @@ node --env-file=.env dist/index.js   # 需要 .env 生效时使用
 | 层 | 目录 | 职责 | 本 Work 状态 |
 |---|---|---|---|
 | 接入层 | `src/access/http` | REST 路由与统一错误处理器 | **已实现**（`/api/v1`） |
-| 应用层 | `src/app/` | 接口与版本管理编排、仓储端口与 AppError | **已实现**（api-management）；其余占位 |
+| 应用层 | `src/app/` | 接口/版本与用例编排、仓储端口与 AppError | **已实现**（api-management、testcase）；其余占位 |
 | 能力层 | `src/capability/` | 版本解析、匹配、差异、权限、审计、存储抽象 | `version-resolver` 与 `BlobStore` 已实现；其余占位 |
 | 领域层 | `src/domain/` | 领域类型、状态机常量与纯函数 | **已实现**（纯类型 + 纯函数） |
 | 存储层 | `src/storage/` | PostgreSQL、Redis、内容寻址存储；内存仓储 | `memory/` 已实现；`pg`/`redis`/`blob` 仍为空占位 |
@@ -105,7 +105,7 @@ node --env-file=.env dist/index.js   # 需要 .env 生效时使用
 
 - `src/config.ts`：`PORT` / `LOG_LEVEL` 解析纯函数，非法值直接抛错。
 - `src/version.ts`：运行时读取根 `package.json` 的版本号，失败降级为 `0.0.0`。
-- `src/server.ts`：Fastify 组装根；默认装配内存仓储与 `ApiManagementService`，注册 `/healthz`、`/api/v1` 路由与统一错误处理器。
+- `src/server.ts`：Fastify 组装根；默认共享一组内存仓储并装配 `ApiManagementService` 与 `TestCaseService`，注册 `/healthz`、`/api/v1` 路由与统一错误处理器。
 - `src/index.ts`：读取环境变量、监听 `0.0.0.0`、处理 `SIGINT` / `SIGTERM` 优雅退出（10 秒超时后强制退出）。
 
 ## 领域模型
@@ -115,8 +115,9 @@ node --env-file=.env dist/index.js   # 需要 .env 生效时使用
 - `Project`：项目（名称、描述、`ACTIVE`/`ARCHIVED` 状态）。
 - `Api`：逻辑接口，业务身份为「服务 + 方法 + 路径模式」。
 - `ApiVersion`：具体契约版本，含 `status`、`isDefault`、`versionLabel`、`versionSource`、`pathPattern` / `versionRegex`、`headerKey` / `queryKey`、`mediaType`、`compatibility`、`previousVersionId`、`signatureHash` 等字段。
-- `TestCase` / `HttpRequestSpec` / `HttpResponseSpec`：标准用例及请求响应规格。
-- `TestCaseVersion`：用例的不可变版本快照，`TestCase.currentVersionId` 指向它。
+- `TestCase`：标准用例，归属 `ApiVersion`；包含名称、请求/期望响应规格、前置条件、断言、匹配规则、优先级（P0–P3，默认 P2）、标签、负责人与 `provenance`（`source` 为 `manual`/`agent`/`clone`，记录 `createdBy`）。
+- `TestCaseVersion`：用例的**不可变**版本快照（`caseId` 稳定、`versionNo` 递增、`contentHash` 为规范化内容的 SHA-256），`TestCase.currentVersionId` 指向当前版本，历史只追加不覆盖。
+- `HttpRequestSpec` / `HttpResponseSpec`：用例的请求与期望响应规格。
 - `Baseline` / `BaselineItem`：基线快照，`BaselineItem.caseVersionId` 引用 `TestCaseVersion`。
 - `Execution` / `ExecutionResult`：一次回归执行及其结果。
 - `JsonValue`、`HttpMethod` 等通用类型。
@@ -140,6 +141,24 @@ DRAFT → ACTIVE → DEPRECATED → RETIRED
 只允许相邻正向迁移：`DRAFT → ACTIVE → DEPRECATED → RETIRED`。任何跳级（如 `DRAFT → RETIRED`、`ACTIVE → RETIRED`）、任意回退（如 `ACTIVE → DRAFT`）以及自环（如 `ACTIVE → ACTIVE`）均会被拒绝。迁移表在运行时深冻结，`nextStatuses` 返回冻结副本。
 
 > 说明：PRD 未定义 `Baseline` / `Execution` 的状态枚举，骨架中的取值为暂定，后续 Work 需确认。
+
+### TestCase 状态机
+
+唯一合法路径（PRD 9.4）：
+
+```text
+DRAFT → PENDING_REVIEW → ADOPTED → DEPRECATED
+```
+
+`src/domain/test-case-status.ts` 导出：
+
+- `TestCaseStatus` 常量与类型；
+- `TEST_CASE_TRANSITIONS` 迁移表；
+- `canTransitionCase(from, to)` / `assertCaseTransition(from, to)`：非法迁移抛 `InvalidTestCaseTransitionError`；
+- `nextCaseStatuses(from)`：返回允许的下一状态，`DEPRECATED` 为空数组；
+- `isCaseExecutable(status)`：仅 `ADOPTED` 用例参与后续执行。
+
+规则：草稿可编辑；待评审锁定（更新返回 `CASE_NOT_EDITABLE`）；已采纳用例的修改通过 `TestCaseVersion` 追加新版本，历史快照不可变；废弃必须填写原因（`CASE_DEPRECATION_REASON_REQUIRED`）；已废弃为终态且不参与后续执行。
 
 ## 存储抽象
 
@@ -200,6 +219,12 @@ interface BlobStore {
 | `POST /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/transitions` | 状态迁移，body `{ "to": "ACTIVE" }` |
 | `PUT/DELETE /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/default` | 设为/取消默认版本 |
 | `POST /api/v1/projects/:projectId/apis/:apiId/resolve-version` | 版本识别，body `{ "path": "...", "headers": {}, "query": {} }` |
+| `POST /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/cases` | 创建用例草稿（`provenance` 必填） |
+| `GET /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/cases` | 用例列表（`{ items }`，可选 `?status=`） |
+| `GET/PATCH /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/cases/:caseId` | 用例详情/更新（仅 DRAFT 原地更新；ADOPTED 修改追加新版本） |
+| `GET /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/cases/:caseId/versions` | 不可变用例版本列表（按 `versionNo` 升序） |
+| `POST .../cases/:caseId/submit-for-review` / `accept` | 提交评审 / 采纳 |
+| `POST .../cases/:caseId/deprecate` | 废弃，body `{ "reason": "..." }` 必填 |
 
 错误统一返回：
 
@@ -228,6 +253,10 @@ interface BlobStore {
 | `VERSION_NOT_DEFAULTABLE` | 40901 | 409 | 版本当前状态不允许作为默认版本：创建时固定 DRAFT（不能声明 `isDefault`），DRAFT 也不能被设为默认 |
 | `VERSION_NOT_EDITABLE` | 40901 | 409 | 仅 DRAFT 版本允许 PATCH/DELETE；ACTIVE/DEPRECATED/RETIRED 的修改与删除被拒绝 |
 | `VERSION_AMBIGUOUS` | 40902 | 409 | 多个版本同时命中，需显式指定 |
+| `CASE_NOT_FOUND` | 40403 | 404 | 用例不存在或不属于该接口版本 |
+| `CASE_NOT_EDITABLE` | 40901 | 409 | 待评审/已废弃用例不可编辑 |
+| `INVALID_CASE_TRANSITION` | 40901 | 409 | 非法用例状态迁移，`details` 含 `from` / `to` / `allowed` |
+| `CASE_DEPRECATION_REASON_REQUIRED` | 40001 | 400 | 废弃用例时原因为空 |
 
 > 版本标签按「去空白 + 去数字前 v 前缀 + 小写」归一化，因此 `v2`、`V2`、`2` 视为同一版本。
 > 版本识别采用严格冲突语义：请求中出现的每个显式标记都必须命中同一个版本才算识别成功。
@@ -276,7 +305,8 @@ kill "$SERVER_PID"
 
 ## 本切片明确不做
 
-- 录制导入、用例、基线、执行、差异、MCP、前端；
+- 录制/HAR 导入、基线发布、执行与差异、MCP、前端；
+- 用例复制/批量导入导出、跨版本克隆与本切片外的执行引擎（`isCaseExecutable` 只提供状态判定）；
 - PostgreSQL/Redis 物理实现、数据库迁移与 SQL（仓储通过 `src/app/repositories.ts` 端口预留替换点）；
 - 匹配引擎与差异引擎算法；
 - 分页、ETag、鉴权、CORS、限流（后续接入层 Work 补齐）。
@@ -288,7 +318,7 @@ src/
 ├── access/
 │   ├── http/          # REST 路由、统一错误 envelope（/api/v1）
 │   └── {web,mcp,ci}/  # 其他接入协议占位
-├── app/               # ApiManagementService、仓储端口、AppError；其余服务占位
+├── app/               # ApiManagementService、TestCaseService、仓储端口、AppError；其余服务占位
 ├── capability/        # version-resolver 已实现；storage 含 BlobStore + 内存实现
 ├── domain/            # 领域类型、校验、状态机、版本识别纯函数
 ├── storage/           # memory 内存仓储；pg / redis / blob 占位

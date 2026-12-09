@@ -3,7 +3,7 @@ export * from "./errors.js";
 export * from "./ports.js";
 export * from "./repositories.js";
 export * from "./api-management.js";
-export { testCaseService } from "./testcase.js";
+export * from "./testcase.js";
 export { baselineService } from "./baseline.js";
 export { executionService } from "./execution.js";
 export { diffService } from "./diff.js";

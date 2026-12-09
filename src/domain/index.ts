@@ -10,6 +10,8 @@ export * from "./api-version.js";
 export * from "./api-version-policy.js";
 export * from "./version-rule.js";
 export * from "./test-case.js";
+export * from "./test-case-status.js";
 export * from "./test-case-version.js";
+export * from "./test-case-policy.js";
 export * from "./baseline.js";
 export * from "./execution.js";

@@ -9,6 +9,8 @@ import { apiIdentityKey } from "../../domain/api.js";
 import type { ApiVersion } from "../../domain/api-version.js";
 import type { ISODateString } from "../../domain/common.js";
 import type { Project } from "../../domain/project.js";
+import type { TestCase } from "../../domain/test-case.js";
+import type { NewTestCaseVersion, TestCaseVersion } from "../../domain/test-case-version.js";
 import { normalizeVersionLabel } from "../../domain/version-rule.js";
 import type {
   ApiRepository,
@@ -16,6 +18,8 @@ import type {
   CreateIfAbsentResult,
   ProjectRepository,
   Repositories,
+  TestCaseRepository,
+  TestCaseVersionRepository,
 } from "../../app/repositories.js";
 
 export class MemoryProjectRepository implements ProjectRepository {
@@ -242,6 +246,97 @@ export class MemoryApiVersionRepository implements ApiVersionRepository {
   }
 }
 
+export class MemoryTestCaseRepository implements TestCaseRepository {
+  private readonly store = new Map<string, TestCase>();
+
+  async create(testCase: TestCase): Promise<TestCase> {
+    if (this.store.has(testCase.id)) {
+      throw new Error(`TestCase ${testCase.id} already exists`);
+    }
+    this.store.set(testCase.id, clone(testCase));
+    return clone(testCase);
+  }
+
+  async findById(id: string): Promise<TestCase | null> {
+    const testCase = this.store.get(id);
+    return testCase === undefined ? null : clone(testCase);
+  }
+
+  async listByApiVersion(apiVersionId: string): Promise<TestCase[]> {
+    return [...this.store.values()]
+      .filter((testCase) => testCase.apiVersionId === apiVersionId)
+      .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+      .map((testCase) => clone(testCase));
+  }
+
+  async update(testCase: TestCase): Promise<TestCase> {
+    if (!this.store.has(testCase.id)) {
+      throw new Error(`TestCase ${testCase.id} does not exist`);
+    }
+    this.store.set(testCase.id, clone(testCase));
+    return clone(testCase);
+  }
+}
+
+export class MemoryTestCaseVersionRepository implements TestCaseVersionRepository {
+  private readonly store = new Map<string, TestCaseVersion>();
+
+  /**
+   * 原子追加：求最大 versionNo 与写入之间没有 await，因此同一事件循环
+   * tick 内不会被其它并发调用插入；版本一旦写入不再提供修改入口。
+   */
+  async appendNext(version: NewTestCaseVersion): Promise<TestCaseVersion> {
+    if (this.store.has(version.id)) {
+      throw new Error(`TestCaseVersion ${version.id} already exists`);
+    }
+
+    let maxVersionNo = 0;
+    for (const existing of this.store.values()) {
+      if (existing.caseId === version.caseId && existing.versionNo > maxVersionNo) {
+        maxVersionNo = existing.versionNo;
+      }
+    }
+
+    const stored: TestCaseVersion = { ...clone(version), versionNo: maxVersionNo + 1 };
+    this.store.set(stored.id, stored);
+    return clone(stored);
+  }
+
+  async findById(id: string): Promise<TestCaseVersion | null> {
+    const version = this.store.get(id);
+    return version === undefined ? null : clone(version);
+  }
+
+  async findByCaseAndVersionNo(
+    caseId: string,
+    versionNo: number,
+  ): Promise<TestCaseVersion | null> {
+    for (const version of this.store.values()) {
+      if (version.caseId === caseId && version.versionNo === versionNo) {
+        return clone(version);
+      }
+    }
+    return null;
+  }
+
+  async listByCase(caseId: string): Promise<TestCaseVersion[]> {
+    return [...this.store.values()]
+      .filter((version) => version.caseId === caseId)
+      .sort((left, right) => left.versionNo - right.versionNo)
+      .map((version) => clone(version));
+  }
+
+  async latestByCase(caseId: string): Promise<TestCaseVersion | null> {
+    let latest: TestCaseVersion | null = null;
+    for (const version of this.store.values()) {
+      if (version.caseId === caseId && (latest === null || version.versionNo > latest.versionNo)) {
+        latest = version;
+      }
+    }
+    return latest === null ? null : clone(latest);
+  }
+}
+
 export function createMemoryRepositories(
   now: () => ISODateString = () => new Date().toISOString(),
 ): Repositories {
@@ -249,6 +344,8 @@ export function createMemoryRepositories(
     projects: new MemoryProjectRepository(),
     apis: new MemoryApiRepository(),
     versions: new MemoryApiVersionRepository(now),
+    testCases: new MemoryTestCaseRepository(),
+    testCaseVersions: new MemoryTestCaseVersionRepository(),
   };
 }
 

@@ -7,6 +7,8 @@
 import type { Api, ApiMethod } from "../domain/api.js";
 import type { ApiVersion } from "../domain/api-version.js";
 import type { Project } from "../domain/project.js";
+import type { TestCase } from "../domain/test-case.js";
+import type { NewTestCaseVersion, TestCaseVersion } from "../domain/test-case-version.js";
 
 /**
  * 原子创建结果。
@@ -62,8 +64,31 @@ export interface ApiVersionRepository {
   setDefaultForApi(apiId: string, versionId: string | null): Promise<void>;
 }
 
+export interface TestCaseRepository {
+  create(testCase: TestCase): Promise<TestCase>;
+  findById(id: string): Promise<TestCase | null>;
+  listByApiVersion(apiVersionId: string): Promise<TestCase[]>;
+  update(testCase: TestCase): Promise<TestCase>;
+}
+
+/**
+ * 不可变用例版本仓储：只允许追加，不提供 update / delete。
+ *
+ * `appendNext` 必须在同一个同步执行段内完成「求最大 versionNo + 写入」，
+ * 从而原子分配版本号；PostgreSQL 实现应依赖 (case_id, version_no) 唯一约束。
+ */
+export interface TestCaseVersionRepository {
+  appendNext(version: NewTestCaseVersion): Promise<TestCaseVersion>;
+  findById(id: string): Promise<TestCaseVersion | null>;
+  findByCaseAndVersionNo(caseId: string, versionNo: number): Promise<TestCaseVersion | null>;
+  listByCase(caseId: string): Promise<TestCaseVersion[]>;
+  latestByCase(caseId: string): Promise<TestCaseVersion | null>;
+}
+
 export interface Repositories {
   projects: ProjectRepository;
   apis: ApiRepository;
   versions: ApiVersionRepository;
+  testCases: TestCaseRepository;
+  testCaseVersions: TestCaseVersionRepository;
 }
