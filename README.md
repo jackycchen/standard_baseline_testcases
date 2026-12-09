@@ -221,6 +221,7 @@ interface BlobStore {
 | `POST /api/v1/projects/:projectId/apis/:apiId/resolve-version` | 版本识别，body `{ "path": "...", "headers": {}, "query": {} }` |
 | `POST /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/cases` | 创建用例草稿（`provenance` 必填） |
 | `GET /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/cases` | 用例列表（`{ items }`，可选 `?status=`） |
+| `GET /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/cases/export` | 标准测试集只读 JSON 导出（仅 ADOPTED，`{ formatVersion, scope, cases }`；`export` 为保留路径段） |
 | `GET/PATCH /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/cases/:caseId` | 用例详情/更新（仅 DRAFT 原地更新；ADOPTED 修改追加新版本） |
 | `GET /api/v1/projects/:projectId/apis/:apiId/versions/:versionId/cases/:caseId/versions` | 不可变用例版本列表（按 `versionNo` 升序） |
 | `POST .../cases/:caseId/submit-for-review` / `accept` | 提交评审 / 采纳 |
@@ -313,7 +314,7 @@ kill "$SERVER_PID"
 ## 本切片明确不做
 
 - 录制/HAR 导入、基线发布、执行与差异、MCP、前端；
-- 用例复制/批量导入导出、跨版本克隆与本切片外的执行引擎（`isCaseExecutable` 只提供状态判定）；
+- 用例复制/批量导入、基线管理与跨版本克隆，以及本切片外的执行引擎（`isCaseExecutable` 只提供状态判定）；只读标准集 JSON 导出见上文用例路由；
 - PostgreSQL/Redis 物理实现、数据库迁移与 SQL（仓储通过 `src/app/repositories.ts` 端口预留替换点）；
 - 匹配引擎与差异引擎算法；
 - 分页、ETag、鉴权、CORS、限流（后续接入层 Work 补齐）。

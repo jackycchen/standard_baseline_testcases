@@ -216,6 +216,16 @@ export function registerTestCaseRoutes(app: FastifyInstance, service: TestCaseSe
     },
   );
 
+  // 只读标准测试集导出（PRD 9.4 F-052 / F-057）。
+  // 静态段 `export` 必须在 `/:caseId` 之前注册并视为保留路径段：find-my-way
+  // 优先匹配静态路由，因此 id 恰为 `export` 的用例详情将不可达（当前生成
+  // 的 caseId 带 `case_` 前缀，实际不会冲突）。
+  app.get<{ Params: { projectId: string; apiId: string; versionId: string } }>(
+    `${casesUrl}/export`,
+    { schema: { params: caseScopeParams } },
+    async (request) => service.exportStandardTestSet(scopeOf(request.params)),
+  );
+
   app.get<{ Params: { projectId: string; apiId: string; versionId: string; caseId: string } }>(
     `${casesUrl}/:caseId`,
     { schema: { params: caseParams } },
