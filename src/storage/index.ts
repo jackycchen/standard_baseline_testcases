@@ -2,6 +2,7 @@ export * from "./types.js";
 export {
   MemoryApiRepository,
   MemoryApiVersionRepository,
+  MemoryBaselineRepository,
   MemoryProjectRepository,
   MemoryTestCaseRepository,
   MemoryTestCaseVersionRepository,

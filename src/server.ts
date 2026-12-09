@@ -9,11 +9,13 @@ import fastify, { type FastifyInstance, type FastifyServerOptions } from "fastif
 
 import {
   registerApiManagementRoutes,
+  registerBaselineRoutes,
   registerErrorHandling,
   registerTestCaseRoutes,
 } from "./access/http/index.js";
 import type { ApiErrorBody } from "./access/http/errors.js";
 import { ApiManagementService } from "./app/api-management.js";
+import { BaselineService } from "./app/baseline.js";
 import { TestCaseService } from "./app/testcase.js";
 import { buildErrorBody } from "./access/http/errors.js";
 import { createMemoryRepositories } from "./storage/memory/index.js";
@@ -29,6 +31,7 @@ export interface HealthResponse {
 export interface ServerDependencies {
   apiManagement?: ApiManagementService;
   testCase?: TestCaseService;
+  baseline?: BaselineService;
 }
 
 export interface BuildServerOptions {
@@ -51,6 +54,7 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
   const repositories = createMemoryRepositories();
   const apiManagement = options.deps?.apiManagement ?? new ApiManagementService(repositories);
   const testCase = options.deps?.testCase ?? new TestCaseService(repositories);
+  const baseline = options.deps?.baseline ?? new BaselineService(repositories);
 
   registerErrorHandling(app);
 
@@ -60,6 +64,7 @@ export function buildServer(options: BuildServerOptions = {}): FastifyInstance {
 
   registerApiManagementRoutes(app, apiManagement);
   registerTestCaseRoutes(app, testCase);
+  registerBaselineRoutes(app, baseline);
 
   app.setNotFoundHandler((request, reply) => {
     const body: ApiErrorBody = buildErrorBody("NOT_FOUND", "Route not found", request.url);

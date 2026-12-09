@@ -7,6 +7,7 @@
 import type { Api, ApiMethod } from "../../domain/api.js";
 import { apiIdentityKey } from "../../domain/api.js";
 import type { ApiVersion } from "../../domain/api-version.js";
+import type { Baseline, NewBaseline } from "../../domain/baseline.js";
 import type { ISODateString } from "../../domain/common.js";
 import type { Project } from "../../domain/project.js";
 import type { TestCase } from "../../domain/test-case.js";
@@ -15,8 +16,10 @@ import { normalizeVersionLabel } from "../../domain/version-rule.js";
 import type {
   ApiRepository,
   ApiVersionRepository,
+  AppendBaselineResult,
   AppendTestCaseVersionInput,
   AppendTestCaseVersionResult,
+  BaselineRepository,
   CreateIfAbsentResult,
   CreatedTestCaseWithVersion,
   ProjectRepository,
@@ -421,6 +424,94 @@ export class MemoryTestCaseVersionRepository implements TestCaseVersionRepositor
   }
 }
 
+/**
+ * 基线仓储（内存实现）。
+ *
+ * 快照条目直接内嵌在 Baseline 中，因此「基线 + 条目」天然是单次写入；
+ * `appendNext` 的「求最大版本号 + 写入」之间没有 await，同一事件循环 tick
+ * 内不会被其它并发发布插入，从而保证版本号从 1 递增且唯一。
+ * PostgreSQL 实现应在单事务内写 baseline + baseline_item，并依赖
+ * (api_version_id, version_no) 唯一约束。
+ */
+export class MemoryBaselineRepository implements BaselineRepository {
+  private readonly store = new Map<string, Baseline>();
+
+  async appendNext(baseline: NewBaseline): Promise<AppendBaselineResult> {
+    if (this.store.has(baseline.baselineId)) {
+      throw new Error(`Baseline ${baseline.baselineId} already exists`);
+    }
+
+    let maxVersionNo = 0;
+    for (const existing of this.store.values()) {
+      if (
+        existing.apiVersionId === baseline.apiVersionId &&
+        existing.versionNo > maxVersionNo
+      ) {
+        maxVersionNo = existing.versionNo;
+      }
+    }
+
+    const stored: Baseline = { ...clone(baseline), versionNo: maxVersionNo + 1 };
+    this.store.set(stored.baselineId, stored);
+    return { ok: true, baseline: clone(stored) };
+  }
+
+  async findById(baselineId: string): Promise<Baseline | null> {
+    const baseline = this.store.get(baselineId);
+    return baseline === undefined ? null : clone(baseline);
+  }
+
+  async findByApiVersionAndVersionNo(
+    apiVersionId: string,
+    versionNo: number,
+  ): Promise<Baseline | null> {
+    for (const baseline of this.store.values()) {
+      if (baseline.apiVersionId === apiVersionId && baseline.versionNo === versionNo) {
+        return clone(baseline);
+      }
+    }
+    return null;
+  }
+
+  async listByApiVersion(apiVersionId: string): Promise<Baseline[]> {
+    return [...this.store.values()]
+      .filter((baseline) => baseline.apiVersionId === apiVersionId)
+      .sort((left, right) => left.versionNo - right.versionNo)
+      .map((baseline) => clone(baseline));
+  }
+
+  async findCurrent(apiVersionId: string): Promise<Baseline | null> {
+    for (const baseline of this.store.values()) {
+      if (baseline.apiVersionId === apiVersionId && baseline.isCurrent) {
+        return clone(baseline);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 原子切换生效基线：校验归属、清除旧指针、设置新指针都在同一同步段内完成。
+   * 只修改 `isCurrent`，快照与其它元数据保持冻结。
+   */
+  async setCurrent(apiVersionId: string, baselineId: string | null): Promise<void> {
+    if (baselineId !== null) {
+      const target = this.store.get(baselineId);
+      if (target === undefined || target.apiVersionId !== apiVersionId) {
+        throw new Error(
+          `Baseline ${baselineId} does not belong to ApiVersion ${apiVersionId}`,
+        );
+      }
+    }
+
+    for (const baseline of this.store.values()) {
+      if (baseline.apiVersionId !== apiVersionId) {
+        continue;
+      }
+      baseline.isCurrent = baseline.baselineId === baselineId;
+    }
+  }
+}
+
 export function createMemoryRepositories(
   now: () => ISODateString = () => new Date().toISOString(),
 ): Repositories {
@@ -433,6 +524,7 @@ export function createMemoryRepositories(
     versions: new MemoryApiVersionRepository(now),
     testCases: new MemoryTestCaseRepository(testCaseVersions),
     testCaseVersions,
+    baselines: new MemoryBaselineRepository(),
   };
 }
 
