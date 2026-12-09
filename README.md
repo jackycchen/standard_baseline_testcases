@@ -227,6 +227,13 @@ interface BlobStore {
 | `POST .../cases/:caseId/submit-for-review` / `accept` | 提交评审 / 采纳 |
 | `POST .../cases/:caseId/deprecate` | 废弃，body `{ "reason": "..." }` 必填 |
 
+`GET .../cases/export` 以 HTTP 200 返回 JSON：`formatVersion` 为 `"1.0"`，
+`scope` 包含 `projectId`、`apiId`、`apiVersionId`，`cases` 仅包含该接口版本下已采纳（`ADOPTED`）的用例，
+按 `caseId` 的 UTF-16 码元升序排列。每项包含 `caseId`、`caseVersionId`、`versionNo`、`contentHash`
+及当前不可变版本的 `content`。修改已采纳用例后，新导出引用新版本，旧版本仍可从用例版本列表读取。
+无符合条件的用例时返回 `cases: []`；响应不附加导出时间。已归档项目和 `RETIRED` 接口版本仍可导出，
+作用域不匹配则沿用用例读取接口的 404 错误。
+
 错误统一返回：
 
 ```json

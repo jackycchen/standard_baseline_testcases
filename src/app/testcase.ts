@@ -77,8 +77,8 @@ export interface StandardTestCaseExportItem {
 /**
  * 标准测试集只读导出载荷（PRD 9.4 F-052 / F-057）。
  *
- * 只包含 ADOPTED 用例，按 caseId 码元升序稳定排列；不携带导出时间，
- * 状态不变时重复读取的 JSON 字节序一致，便于消费者做内容哈希与缓存。
+ * 只包含 ADOPTED 用例，按 caseId 码元升序稳定排列，不携带导出时间。
+ * 消费者可用 contentHash 比较版本内容，不依赖 JSON 对象键的序列化顺序。
  */
 export interface StandardTestSetExport {
   formatVersion: typeof STANDARD_TEST_SET_FORMAT_VERSION;
@@ -169,24 +169,13 @@ export class TestCaseService {
    * - 读路径沿用 TestCase 只读语义：已归档项目与 RETIRED 版本仍允许导出。
    */
   async exportStandardTestSet(scope: TestCaseScope): Promise<StandardTestSetExport> {
-    await this.requireScope(scope, { write: false });
-
-    const adopted = (await this.testCases.listByApiVersion(scope.apiVersionId)).filter(
-      (testCase) => testCase.status === TestCaseStatus.ADOPTED,
-    );
+    const adopted = await this.listCases(scope, { status: TestCaseStatus.ADOPTED });
     // 稳定排序：与仓储的 createdAt 返回顺序解耦，使用码元比较避免 locale 差异。
     adopted.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
 
     const cases: StandardTestCaseExportItem[] = [];
     for (const testCase of adopted) {
-      const version = await this.testCaseVersions.findById(testCase.currentVersionId);
-      if (version === null) {
-        throw new AppError(
-          "INTERNAL_ERROR",
-          `Current version ${testCase.currentVersionId} of test case ${testCase.id} was not found`,
-          { caseId: testCase.id, versionId: testCase.currentVersionId },
-        );
-      }
+      const version = await this.requireCurrentVersion(testCase);
       cases.push({
         caseId: testCase.id,
         caseVersionId: version.id,
@@ -416,15 +405,19 @@ export class TestCaseService {
   }
 
   private async toDetail(testCase: TestCase): Promise<TestCaseDetail> {
+    return { ...testCase, currentVersion: await this.requireCurrentVersion(testCase) };
+  }
+
+  private async requireCurrentVersion(testCase: TestCase): Promise<TestCaseVersion> {
     const currentVersion = await this.testCaseVersions.findById(testCase.currentVersionId);
-    if (currentVersion === null) {
+    if (currentVersion === null || currentVersion.caseId !== testCase.id) {
       throw new AppError(
         "INTERNAL_ERROR",
         `Current version ${testCase.currentVersionId} of test case ${testCase.id} was not found`,
         { caseId: testCase.id, versionId: testCase.currentVersionId },
       );
     }
-    return { ...testCase, currentVersion };
+    return currentVersion;
   }
 
   /** 校验作用域存在且归属一致；写操作额外拒绝已归档项目。 */

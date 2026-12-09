@@ -6,6 +6,7 @@ import type { FastifyInstance } from "fastify";
 import {
   ApiManagementService,
   TestCaseService,
+  systemIdGenerator,
   type StandardTestCaseExportItem,
   type StandardTestSetExport,
 } from "../src/app/index.js";
@@ -129,6 +130,7 @@ test("标准集导出：正常导出已采纳用例，含冻结版本字段且�
 
     const response = await exportSet(app, seedValue);
     assert.equal(response.statusCode, 200, response.body);
+    assert.match(response.headers["content-type"] ?? "", /^application\/json\b/);
     const body = response.json() as StandardTestSetExport;
 
     assert.equal(body.formatVersion, "1.0");
@@ -171,7 +173,9 @@ test("标准集导出：混合状态仅保留 ADOPTED，其余状态不进入标
     const draft = await createCase(app, seedValue, { name: "草稿" });
 
     const pending = await createCase(app, seedValue, { name: "待评审" });
-    await post(app, `${seedValue.casesUrl}/${pending.id}/submit-for-review`);
+    const review = await post(app, `${seedValue.casesUrl}/${pending.id}/submit-for-review`);
+    assert.equal(review.statusCode, 200, review.body);
+    assert.equal((review.json() as CaseDetail).status, "PENDING_REVIEW");
 
     const deprecated = await createCase(app, seedValue, { name: "已废弃" });
     await adopt(app, seedValue, deprecated.id);
@@ -201,20 +205,38 @@ test("标准集导出：混合状态仅保留 ADOPTED，其余状态不进入标
   }
 });
 
-test("标准集导出：空集合成功返回空列表", async () => {
+test("标准集导出：无采纳用例时返回空列表，不包含同接口其他版本的用例", async () => {
   const app = buildServer();
   try {
     const seedValue = await seed(app);
+    const scope = {
+      projectId: seedValue.project.id,
+      apiId: seedValue.api.id,
+      apiVersionId: seedValue.version.id,
+    };
+    const expected = { formatVersion: "1.0", scope, cases: [] };
 
     const empty = await exportSet(app, seedValue);
     assert.equal(empty.statusCode, 200, empty.body);
-    assert.deepEqual((empty.json() as StandardTestSetExport).cases, []);
+    assert.deepEqual(empty.json(), expected);
 
-    // 只有草稿时仍为空：草稿不构成标准测试集。
+    const versionsUrl = `/api/v1/projects/${scope.projectId}/apis/${scope.apiId}/versions`;
+    const siblingResponse = await post(app, versionsUrl, { versionLabel: "v2", versionSource: "MANUAL" });
+    assert.equal(siblingResponse.statusCode, 201, siblingResponse.body);
+    const siblingVersion = siblingResponse.json() as ApiVersion;
+    const casesUrl = `${versionsUrl}/${siblingVersion.id}/cases`;
+    const sibling = { ...seedValue, version: siblingVersion, casesUrl, exportUrl: `${casesUrl}/export` };
+    const siblingCase = await createCase(app, sibling);
+    await adopt(app, sibling, siblingCase.id);
+
     await createCase(app, seedValue);
     const stillEmpty = await exportSet(app, seedValue);
     assert.equal(stillEmpty.statusCode, 200, stillEmpty.body);
-    assert.deepEqual((stillEmpty.json() as StandardTestSetExport).cases, []);
+    assert.deepEqual(stillEmpty.json(), expected);
+
+    const siblingExport = await exportSet(app, sibling);
+    assert.equal(siblingExport.statusCode, 200, siblingExport.body);
+    assert.deepEqual(byCaseId((siblingExport.json() as StandardTestSetExport).cases), [siblingCase.id]);
   } finally {
     await app.close();
   }
@@ -303,6 +325,8 @@ test("标准集导出：修改已采纳用例后版本钉住，历史版本不�
     assert.equal(afterItem.versionNo, 2);
     assert.notEqual(afterItem.caseVersionId, beforeItem.caseVersionId);
     assert.notEqual(afterItem.contentHash, beforeItem.contentHash);
+    assert.equal(afterItem.contentHash, patchedBody.currentVersion.contentHash);
+    assert.deepEqual(afterItem.content, patchedBody.currentVersion.content);
     assert.equal(afterItem.content.name, "版本后");
 
     // 历史版本仍完整保留，导出的旧版本内容依旧可读取。
@@ -312,41 +336,81 @@ test("标准集导出：修改已采纳用例后版本钉住，历史版本不�
     });
     assert.equal(versionsResponse.statusCode, 200);
     const versions = (versionsResponse.json() as { items: TestCaseVersion[] }).items;
-    assert.equal(versions.length, 2);
-    assert.equal(versions[0]?.content.name, "版本前");
+    assert.deepEqual(versions.map((version) => version.id), [beforeItem.caseVersionId, afterItem.caseVersionId]);
+    assert.deepEqual(versions[0]?.content, beforeItem.content);
     assert.equal(versions[0]?.contentHash, beforeItem.contentHash);
-    assert.equal(versions[1]?.content.name, "版本后");
+    assert.deepEqual(versions[1]?.content, afterItem.content);
   } finally {
     await app.close();
   }
 });
 
-test("标准集导出：相同状态重复读取顺序与字节一致", async () => {
-  const app = buildServer();
+test("标准集导出：按 caseId 码元排序，不依赖创建顺序，重复读取一致", async () => {
+  const repositories = createMemoryRepositories();
+  const ids = ["case_z", "case_a", "case_Z"];
+  const remainingIds = ids.values();
+  const testCase = new TestCaseService({
+    ...repositories,
+    ids: {
+      next(prefix) {
+        if (prefix !== "case") return systemIdGenerator.next(prefix);
+        const id = remainingIds.next().value;
+        assert.ok(id, "unexpected case ID request");
+        return id;
+      },
+    },
+  });
+  const app = buildServer({ deps: { apiManagement: new ApiManagementService(repositories), testCase } });
   try {
     const seedValue = await seed(app);
-    const createdIds: string[] = [];
-    for (let index = 0; index < 5; index++) {
+    for (const [index, id] of ids.entries()) {
       const created = await createCase(app, seedValue, { name: `批量用例 ${index}` });
-      await adopt(app, seedValue, created.id);
-      createdIds.push(created.id);
+      assert.equal(created.id, id);
+      await adopt(app, seedValue, id);
     }
 
     const first = await exportSet(app, seedValue);
     const second = await exportSet(app, seedValue);
     assert.equal(first.statusCode, 200, first.body);
     assert.equal(second.statusCode, 200, second.body);
-
-    // 字节级一致：无时间字段、排序与对象键顺序稳定。
     assert.equal(first.body, second.body);
+    assert.deepEqual(byCaseId((first.json() as StandardTestSetExport).cases), ["case_Z", "case_a", "case_z"]);
+  } finally {
+    await app.close();
+  }
+});
 
-    const firstBody = first.json() as StandardTestSetExport;
-    const ids = byCaseId(firstBody.cases);
-    assert.deepEqual([...ids].sort(), [...createdIds].sort());
-    const sortedByCodeUnit = [...ids].sort((left, right) =>
-      left < right ? -1 : left > right ? 1 : 0,
-    );
-    assert.deepEqual(ids, sortedByCodeUnit);
+test("标准集导出：只读取冻结版本，拒绝缺失或属于其他用例的版本引用", async () => {
+  const repositories = createMemoryRepositories();
+  const app = buildServer({
+    deps: {
+      apiManagement: new ApiManagementService(repositories),
+      testCase: new TestCaseService(repositories),
+    },
+  });
+  try {
+    const seedValue = await seed(app);
+    const adopted = await createCase(app, seedValue, { name: "冻结内容" });
+    await adopt(app, seedValue, adopted.id);
+    const other = await createCase(app, seedValue, { name: "其他用例内容" });
+
+    // 模拟投影与快照不一致，确保导出不会改写投影或从投影构造内容。
+    const testCase = await repositories.testCases.findById(adopted.id);
+    assert.ok(testCase);
+    const projection = { ...testCase, name: "投影内容" };
+    await repositories.testCases.update(projection);
+    const response = await exportSet(app, seedValue);
+    assert.equal(response.statusCode, 200, response.body);
+    assert.deepEqual((response.json() as StandardTestSetExport).cases[0]?.content, adopted.currentVersion.content);
+    assert.deepEqual(await repositories.testCases.findById(adopted.id), projection);
+
+    for (const currentVersionId of ["casever_missing", other.currentVersion.id]) {
+      await repositories.testCases.update({ ...projection, currentVersionId });
+      const broken = await exportSet(app, seedValue);
+      assert.equal(broken.statusCode, 500, broken.body);
+      assert.equal(errorOf(broken).code, "INTERNAL_ERROR");
+      assert.equal(errorOf(broken).numericCode, 50001);
+    }
   } finally {
     await app.close();
   }
