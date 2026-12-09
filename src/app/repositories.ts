@@ -64,11 +64,55 @@ export interface ApiVersionRepository {
   setDefaultForApi(apiId: string, versionId: string | null): Promise<void>;
 }
 
+/** 原子创建「用例 + 首个版本」的结果。 */
+export interface CreatedTestCaseWithVersion {
+  readonly testCase: TestCase;
+  readonly version: TestCaseVersion;
+}
+
+/** CAS 式「追加版本 + 推进 currentVersionId」的输入。 */
+export interface AppendTestCaseVersionInput {
+  /** 完整的下一投影；其 currentVersionId 必须等于 version.id。 */
+  readonly testCase: TestCase;
+  readonly version: NewTestCaseVersion;
+  /** 调用方读取到的 currentVersionId；仓储发现已变化时返回冲突而不写入。 */
+  readonly expectedCurrentVersionId: string;
+}
+
+/** CAS 结果：冲突时返回当前值，调用方可重新读取后重试。 */
+export type AppendTestCaseVersionResult =
+  | { readonly ok: true; readonly testCase: TestCase; readonly version: TestCaseVersion }
+  | {
+      readonly ok: false;
+      readonly reason: "VERSION_CONFLICT";
+      readonly currentVersionId: string | null;
+    };
+
 export interface TestCaseRepository {
   create(testCase: TestCase): Promise<TestCase>;
+  /**
+   * 原子创建用例及其首个不可变版本。
+   *
+   * 端口语义：要么用例与版本同时可见，要么都不写入——失败（如用例 ID
+   * 重复、版本 ID 冲突）不得留下孤儿 TestCaseVersion。
+   * 内存实现把「查重 + 版本号分配 + 两处写入」放在同一个同步执行段；
+   * PostgreSQL 实现必须使用单事务，并依赖 (case_id, version_no) 唯一约束。
+   */
+  createWithInitialVersion(
+    testCase: TestCase,
+    version: NewTestCaseVersion,
+  ): Promise<CreatedTestCaseWithVersion>;
   findById(id: string): Promise<TestCase | null>;
   listByApiVersion(apiVersionId: string): Promise<TestCase[]>;
   update(testCase: TestCase): Promise<TestCase>;
+  /**
+   * CAS 原子写入：仅当仓储中的 currentVersionId 仍等于 expectedCurrentVersionId
+   * 时才追加版本并更新用例投影，否则返回 VERSION_CONFLICT 且不产生任何写入。
+   * 这样并发修改不会覆盖他人的 currentVersionId，也不会产生断链版本。
+   */
+  appendVersionAndUpdate(
+    input: AppendTestCaseVersionInput,
+  ): Promise<AppendTestCaseVersionResult>;
 }
 
 /**

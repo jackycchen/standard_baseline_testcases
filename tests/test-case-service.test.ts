@@ -8,7 +8,7 @@ import {
   type TestCaseScope,
 } from "../src/app/index.js";
 import type { Api, ApiVersion, CreateTestCaseInput, Project } from "../src/domain/index.js";
-import { DomainValidationError } from "../src/domain/index.js";
+import { DomainValidationError, canonicalTestCaseContent } from "../src/domain/index.js";
 import { createMemoryRepositories } from "../src/storage/index.js";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
@@ -16,6 +16,7 @@ const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 interface Harness {
   apiManagement: ApiManagementService;
   testCases: TestCaseService;
+  repositories: ReturnType<typeof createMemoryRepositories>;
 }
 
 interface Seeded {
@@ -34,6 +35,7 @@ function createHarness(): Harness {
   return {
     apiManagement: new ApiManagementService({ ...repositories, clock, ids }),
     testCases: new TestCaseService({ ...repositories, clock, ids }),
+    repositories,
   };
 }
 
@@ -363,5 +365,282 @@ test("TestCase 服务：废弃必须填写原因，废弃后不可编辑且为�
   await assert.rejects(
     () => harness.testCases.deprecate(scope, draft.id, "直接废弃"),
     expectAppError("INVALID_CASE_TRANSITION"),
+  );
+});
+
+test("TestCase 服务：RETIRED 版本标准集只读，所有写路径返回 VERSION_RETIRED", async () => {
+  const harness = createHarness();
+  const { project, api, version, scope } = await seed(harness);
+  const created = await harness.testCases.createCase(scope, validInput());
+
+  // DRAFT → ACTIVE → DEPRECATED → RETIRED（PRD 7.3）。
+  for (const to of ["ACTIVE", "DEPRECATED", "RETIRED"] as const) {
+    await harness.apiManagement.transitionVersion(project.id, api.id, version.id, to);
+  }
+
+  const expectRetired = (error: unknown): boolean => {
+    assert.ok(error instanceof AppError, `expected AppError, got ${String(error)}`);
+    assert.equal(error.code, "VERSION_RETIRED");
+    assert.equal(error.numericCode, 40405);
+    assert.equal(error.httpStatus, 404);
+    return true;
+  };
+
+  await assert.rejects(
+    () => harness.testCases.createCase(scope, validInput({ name: "下线后新建" })),
+    expectRetired,
+  );
+  await assert.rejects(
+    () => harness.testCases.updateCase(scope, created.id, { name: "下线后修改" }),
+    expectRetired,
+  );
+  await assert.rejects(
+    () => harness.testCases.submitForReview(scope, created.id),
+    expectRetired,
+  );
+  await assert.rejects(() => harness.testCases.accept(scope, created.id), expectRetired);
+  await assert.rejects(
+    () => harness.testCases.deprecate(scope, created.id, "下线后废弃"),
+    expectRetired,
+  );
+
+  // 只读路径不受影响：归档标准集仍可查询。
+  const detail = await harness.testCases.getCase(scope, created.id);
+  assert.equal(detail.status, "DRAFT");
+  assert.equal((await harness.testCases.listCases(scope)).length, 1);
+  assert.equal((await harness.testCases.listVersions(scope, created.id)).length, 1);
+});
+
+test("TestCase 服务：provenance 创建后只读，原样带回允许、改写被拒", async () => {
+  const harness = createHarness();
+  const { scope } = await seed(harness);
+  const created = await harness.testCases.createCase(scope, validInput());
+
+  const expectImmutable = (error: unknown): boolean => {
+    assert.ok(error instanceof AppError, `expected AppError, got ${String(error)}`);
+    assert.equal(error.code, "CASE_PROVENANCE_IMMUTABLE");
+    assert.equal(error.numericCode, 40901);
+    assert.equal(error.httpStatus, 409);
+    return true;
+  };
+
+  // 键顺序不同但语义相同：允许原样带回。
+  const unchanged = await harness.testCases.updateCase(scope, created.id, {
+    name: "正常创建订单（改）",
+    provenance: { createdBy: "alice", source: "manual" },
+  });
+  assert.equal(unchanged.currentVersion.versionNo, 2);
+  assert.equal(unchanged.provenance.createdBy, "alice");
+
+  // 改写 createdBy / source / clonedFrom 均被拒绝，且不追加版本。
+  await assert.rejects(
+    () =>
+      harness.testCases.updateCase(scope, created.id, {
+        name: "篡改审计",
+        provenance: { source: "manual", createdBy: "mallory" },
+      }),
+    expectImmutable,
+  );
+  await assert.rejects(
+    () =>
+      harness.testCases.updateCase(scope, created.id, {
+        provenance: { source: "agent", createdBy: "alice", agentId: "evil-agent" },
+      }),
+    expectImmutable,
+  );
+
+  const cloned = await harness.testCases.createCase(
+    scope,
+    validInput({
+      name: "跨版本克隆",
+      provenance: {
+        source: "clone",
+        createdBy: "alice",
+        clonedFrom: { caseId: "case_source", versionId: "casever_source" },
+      },
+    }),
+  );
+  await assert.rejects(
+    () =>
+      harness.testCases.updateCase(scope, cloned.id, {
+        name: "改写来源",
+        provenance: {
+          source: "clone",
+          createdBy: "alice",
+          clonedFrom: { caseId: "case_source", versionId: "casever_other" },
+        },
+      }),
+    expectImmutable,
+  );
+
+  // 非法 provenance 仍按校验错误返回（先校验、后比较）。
+  await assert.rejects(
+    () =>
+      harness.testCases.updateCase(scope, created.id, {
+        provenance: { source: "agent", createdBy: "alice" },
+      }),
+    DomainValidationError,
+  );
+
+  const after = await harness.testCases.getCase(scope, created.id);
+  assert.equal(after.provenance.createdBy, "alice");
+  assert.equal(after.provenance.source, "manual");
+  assert.equal(after.currentVersion.versionNo, 2);
+  assert.equal((await harness.testCases.listVersions(scope, created.id)).length, 2);
+  assert.equal(after.name, "正常创建订单（改）");
+});
+
+test("TestCase 服务：创建失败不留下孤儿 TestCaseVersion", async () => {
+  const repositories = createMemoryRepositories(() => TIMESTAMP);
+  let counter = 0;
+  let duplicateCaseId: string | null = null;
+  const clock = { now: () => TIMESTAMP };
+  const ids = {
+    next: (prefix: string) => {
+      if (prefix === "case" && duplicateCaseId !== null) {
+        return duplicateCaseId;
+      }
+      return `${prefix}_${++counter}`;
+    },
+  };
+  const apiManagement = new ApiManagementService({ ...repositories, clock, ids });
+  const testCases = new TestCaseService({ ...repositories, clock, ids });
+  const harness: Harness = { apiManagement, testCases, repositories };
+  const { scope } = await seed(harness);
+
+  const first = await testCases.createCase(scope, validInput());
+  duplicateCaseId = first.id;
+
+  await assert.rejects(
+    () => testCases.createCase(scope, validInput({ name: "重复用例 ID" })),
+    /already exists/,
+  );
+
+  // 原子创建在用例查重失败时不应追加版本。
+  const versions = await repositories.testCaseVersions.listByCase(first.id);
+  assert.equal(versions.length, 1);
+  assert.equal(versions[0]?.versionNo, 1);
+  assert.equal((await testCases.listCases(scope)).length, 1);
+});
+
+test("TestCase 服务：并发更新不丢 currentVersionId，版本链保持完整", async () => {
+  const harness = createHarness();
+  const { scope } = await seed(harness);
+  const created = await harness.testCases.createCase(scope, validInput());
+
+  const [left, right] = await Promise.all([
+    harness.testCases.updateCase(scope, created.id, { name: "并发写入 A" }),
+    harness.testCases.updateCase(scope, created.id, { name: "并发写入 B" }),
+  ]);
+
+  const detail = await harness.testCases.getCase(scope, created.id);
+  const versions = await harness.testCases.listVersions(scope, created.id);
+
+  // 两个写者都完成（CAS 冲突由服务层重试消化），版本链 1→2→3 连续。
+  assert.deepEqual(
+    versions.map((version) => version.versionNo),
+    [1, 2, 3],
+  );
+  assert.deepEqual(
+    [left.currentVersion.versionNo, right.currentVersion.versionNo].sort(),
+    [2, 3],
+  );
+
+  // currentVersionId 必须指向链尾，且投影内容与链尾一致。
+  const tail = versions.at(-1)!;
+  assert.equal(detail.currentVersionId, tail.id);
+  assert.equal(detail.currentVersion.id, tail.id);
+  assert.equal(detail.name, tail.content.name);
+  assert.equal(detail.currentVersion.contentHash, tail.contentHash);
+});
+
+test("TestCase 服务：__proto__ 键经内存仓储克隆后仍是自有可枚举键且无原型污染", async () => {
+  const harness = createHarness();
+  const { scope } = await seed(harness);
+
+  // 用 JSON.parse 构造真实的自有 __proto__ 数据键（对象字面量会触发 setter）。
+  const requestHeaders = JSON.parse('{"__proto__":"req-proto","X-Trace":"req"}');
+  const query = JSON.parse('{"__proto__":"q-proto"}');
+  const requestBody = JSON.parse('{"__proto__":{"polluted":true},"ok":1}');
+  const responseHeaders = JSON.parse('{"__proto__":"resp-proto","X-Trace":"resp"}');
+  const responseBody = JSON.parse('{"__proto__":{"polluted":true},"ok":true}');
+
+  const created = await harness.testCases.createCase(
+    scope,
+    validInput({
+      request: {
+        method: "POST",
+        path: "/order/create",
+        headers: requestHeaders,
+        query,
+        body: requestBody,
+      },
+      expectedResponse: { statusCode: 200, headers: responseHeaders, body: responseBody },
+    }),
+  );
+
+  // 创建返回值与再次读取都经过 structuredClone，键不得被静默丢弃。
+  for (const detail of [created, await harness.testCases.getCase(scope, created.id)]) {
+    assert.ok(Object.hasOwn(detail.request.headers!, "__proto__"));
+    assert.equal(detail.request.headers!["__proto__"], "req-proto");
+    assert.ok(Object.hasOwn(detail.request.query!, "__proto__"));
+    assert.equal(detail.request.query!["__proto__"], "q-proto");
+    assert.ok(Object.hasOwn(detail.request.body as object, "__proto__"));
+    assert.ok(Object.hasOwn(detail.expectedResponse.headers!, "__proto__"));
+    assert.equal(detail.expectedResponse.headers!["__proto__"], "resp-proto");
+    assert.ok(Object.hasOwn(detail.expectedResponse.body as object, "__proto__"));
+  }
+
+  // structuredClone 返回普通对象，但自有 __proto__ 数据键不会触发原型 setter。
+  assert.equal(Object.getPrototypeOf(created.expectedResponse.headers), Object.prototype);
+  assert.equal(({} as Record<string, unknown>)["polluted"], undefined);
+  assert.equal(Object.hasOwn(Object.prototype, "polluted"), false);
+
+  // 版本快照的 canonical 内容同样保留该键。
+  const [version] = await harness.testCases.listVersions(scope, created.id);
+  assert.ok(version !== undefined);
+  assert.ok(canonicalTestCaseContent(version.content).includes('"__proto__"'));
+  assert.equal(Object.hasOwn(version.content.expectedResponse.headers!, "__proto__"), true);
+});
+
+test("TestCase 服务：CAS 重试耗尽返回稳定的 CASE_UPDATE_CONFLICT", async () => {
+  const repositories = createMemoryRepositories(() => TIMESTAMP);
+  let counter = 0;
+  const clock = { now: () => TIMESTAMP };
+  const ids = { next: (prefix: string) => `${prefix}_${++counter}` };
+  const apiManagement = new ApiManagementService({ ...repositories, clock, ids });
+  const testCases = new TestCaseService({ ...repositories, clock, ids });
+  const { scope } = await seed({ apiManagement, testCases, repositories });
+
+  const created = await testCases.createCase(scope, validInput());
+
+  // 桩仓储始终报告版本冲突：服务层应有限重试后返回稳定错误，而不是死循环。
+  let attempts = 0;
+  repositories.testCases.appendVersionAndUpdate = async () => {
+    attempts += 1;
+    return {
+      ok: false,
+      reason: "VERSION_CONFLICT",
+      currentVersionId: created.currentVersionId,
+    };
+  };
+
+  await assert.rejects(
+    () => testCases.updateCase(scope, created.id, { name: "永远冲突" }),
+    (error: unknown): boolean => {
+      assert.ok(error instanceof AppError, `expected AppError, got ${String(error)}`);
+      assert.equal(error.code, "CASE_UPDATE_CONFLICT");
+      assert.equal(error.numericCode, 40901);
+      assert.equal(error.httpStatus, 409);
+      return true;
+    },
+  );
+
+  assert.equal(attempts, 3);
+  // 冲突期间不得追加任何版本，版本链保持 1。
+  const versions = await testCases.listVersions(scope, created.id);
+  assert.deepEqual(
+    versions.map((version) => version.versionNo),
+    [1],
   );
 });

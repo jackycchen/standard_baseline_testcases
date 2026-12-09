@@ -7,13 +7,16 @@
  */
 import type { Api } from "../domain/api.js";
 import type { ApiVersion } from "../domain/api-version.js";
+import { ApiVersionStatus } from "../domain/api-version-status.js";
 import { DomainValidationError } from "../domain/errors.js";
 import type { Project } from "../domain/project.js";
 import { isProjectArchived } from "../domain/project.js";
 import {
   normalizeCaseChangeReason,
+  normalizeTestCaseProvenance,
   mergeTestCaseContent,
   requireCaseDeprecationReason,
+  testCaseProvenanceEquals,
   validateCreateTestCaseInput,
 } from "../domain/test-case-policy.js";
 import type {
@@ -28,7 +31,7 @@ import {
   assertCaseTransition,
   nextCaseStatuses,
 } from "../domain/test-case-status.js";
-import type { TestCaseVersion } from "../domain/test-case-version.js";
+import type { NewTestCaseVersion, TestCaseVersion } from "../domain/test-case-version.js";
 import { hashTestCaseContent } from "../domain/test-case-version.js";
 import { AppError } from "./errors.js";
 import { systemClock, systemIdGenerator, type Clock, type IdGenerator } from "./ports.js";
@@ -54,6 +57,14 @@ export interface TestCaseServiceDependencies extends Repositories {
   clock?: Clock;
   ids?: IdGenerator;
 }
+
+/**
+ * 并发更新 CAS 冲突后的有限重试次数。
+ *
+ * 每次冲突都会重新读取最新用例（含状态与 currentVersionId）并重新合并补丁，
+ * 因此最终写入始终基于最新内容；超过次数后返回 CASE_UPDATE_CONFLICT。
+ */
+const CASE_UPDATE_MAX_ATTEMPTS = 3;
 
 export class TestCaseService {
   private readonly projects: Repositories["projects"];
@@ -83,24 +94,21 @@ export class TestCaseService {
     const content = validateCreateTestCaseInput(input);
     const now = this.clock.now();
     const caseId = this.ids.next("case");
-
-    const version = await this.appendVersion(caseId, content, {
-      now,
-      changeReason: undefined,
-    });
+    const version = this.buildVersion(caseId, content, { now });
 
     const testCase: TestCase = {
+      ...content,
       id: caseId,
       apiVersionId: scope.apiVersionId,
       status: TestCaseStatus.DRAFT,
       currentVersionId: version.id,
       createdAt: now,
       updatedAt: now,
-      ...content,
     };
 
-    const created = await this.testCases.create(testCase);
-    return { ...created, currentVersion: version };
+    // 用例与首个版本必须原子落库：失败时不得留下孤儿 TestCaseVersion。
+    const created = await this.testCases.createWithInitialVersion(testCase, version);
+    return { ...created.testCase, currentVersion: created.version };
   }
 
   async getCase(scope: TestCaseScope, caseId: string): Promise<TestCaseDetail> {
@@ -131,37 +139,58 @@ export class TestCaseService {
     input: UpdateTestCaseInput,
   ): Promise<TestCaseDetail> {
     await this.requireScope(scope, { write: true });
-    const existing = await this.requireCase(scope, caseId);
 
-    if (
-      existing.status === TestCaseStatus.PENDING_REVIEW ||
-      existing.status === TestCaseStatus.DEPRECATED
-    ) {
-      throw new AppError(
-        "CASE_NOT_EDITABLE",
-        `Test case ${existing.id} is ${existing.status} and cannot be modified`,
-        { caseId: existing.id, status: existing.status },
-      );
+    // 读-合并-写跨越用例与版本两个仓储，必须用 CAS 推进 currentVersionId；
+    // 冲突时重新读取最新投影后重试，避免并发写覆盖版本链尾。
+    for (let attempt = 0; attempt < CASE_UPDATE_MAX_ATTEMPTS; attempt++) {
+      const existing = await this.requireCase(scope, caseId);
+
+      if (
+        existing.status === TestCaseStatus.PENDING_REVIEW ||
+        existing.status === TestCaseStatus.DEPRECATED
+      ) {
+        throw new AppError(
+          "CASE_NOT_EDITABLE",
+          `Test case ${existing.id} is ${existing.status} and cannot be modified`,
+          { caseId: existing.id, status: existing.status },
+        );
+      }
+
+      // provenance 创建后只读（F-059）：允许原样带回，任何改写都拒绝。
+      this.assertProvenanceUnchanged(existing, input);
+
+      const content = mergeTestCaseContent(existing, input);
+      const changeReason = normalizeCaseChangeReason(input.changeReason);
+      const now = this.clock.now();
+      const version = this.buildVersion(existing.id, content, { now, changeReason });
+
+      const next: TestCase = {
+        ...content,
+        id: existing.id,
+        apiVersionId: existing.apiVersionId,
+        status: existing.status,
+        currentVersionId: version.id,
+        createdAt: existing.createdAt,
+        updatedAt: now,
+      };
+
+      const result = await this.testCases.appendVersionAndUpdate({
+        testCase: next,
+        version,
+        expectedCurrentVersionId: existing.currentVersionId,
+      });
+
+      if (result.ok) {
+        return { ...result.testCase, currentVersion: result.version };
+      }
+      // VERSION_CONFLICT：其它写者已推进版本链，重新读取后重试。
     }
 
-    const content = mergeTestCaseContent(existing, input);
-    const changeReason = normalizeCaseChangeReason(input.changeReason);
-    const now = this.clock.now();
-
-    const version = await this.appendVersion(existing.id, content, { now, changeReason });
-
-    const next: TestCase = {
-      ...content,
-      id: existing.id,
-      apiVersionId: existing.apiVersionId,
-      status: existing.status,
-      currentVersionId: version.id,
-      createdAt: existing.createdAt,
-      updatedAt: now,
-    };
-
-    const updated = await this.testCases.update(next);
-    return { ...updated, currentVersion: version };
+    throw new AppError(
+      "CASE_UPDATE_CONFLICT",
+      `Test case ${caseId} was modified concurrently; please retry`,
+      { caseId },
+    );
   }
 
   async listVersions(scope: TestCaseScope, caseId: string): Promise<TestCaseVersion[]> {
@@ -262,12 +291,13 @@ export class TestCaseService {
     }
   }
 
-  private async appendVersion(
+  /** 构造待写入的不可变版本；versionNo 由仓储在原子写入段内分配。 */
+  private buildVersion(
     caseId: string,
     content: TestCaseContent,
     options: { now: string; changeReason?: string },
-  ): Promise<TestCaseVersion> {
-    return this.testCaseVersions.appendNext({
+  ): NewTestCaseVersion {
+    return {
       id: this.ids.next("casever"),
       caseId,
       contentHash: hashTestCaseContent(content),
@@ -277,7 +307,30 @@ export class TestCaseService {
       createdAt: options.now,
       frozenAt: options.now,
       ...(options.changeReason === undefined ? {} : { changeReason: options.changeReason }),
-    });
+    };
+  }
+
+  /**
+   * provenance 创建后不可变（PRD F-059 审计可信度）。
+   *
+   * 先将传入值规范化（复用 F-059/F-060 条件必填校验），再与既有 provenance
+   * 做键顺序无关的深比较；完全相同才允许原样带回，否则返回稳定错误码。
+   */
+  private assertProvenanceUnchanged(existing: TestCase, input: UpdateTestCaseInput): void {
+    if (input.provenance === undefined) {
+      return;
+    }
+
+    const incoming = normalizeTestCaseProvenance(input.provenance);
+    if (testCaseProvenanceEquals(incoming, existing.provenance)) {
+      return;
+    }
+
+    throw new AppError(
+      "CASE_PROVENANCE_IMMUTABLE",
+      `Provenance of test case ${existing.id} is immutable after creation`,
+      { caseId: existing.id },
+    );
   }
 
   private async toDetail(testCase: TestCase): Promise<TestCaseDetail> {
@@ -326,6 +379,21 @@ export class TestCaseService {
         "API_VERSION_NOT_FOUND",
         `Api version ${scope.apiVersionId} was not found for api ${scope.apiId}`,
         { apiId: scope.apiId, apiVersionId: scope.apiVersionId },
+      );
+    }
+
+    // PRD 7.3：RETIRED 版本的标准集归档只读。写路径（新建/修改/评审/采纳/废弃）
+    // 统一在此拒绝，读路径（get/list）不受影响；40405 与版本解析保持同码。
+    if (options.write && apiVersion.status === ApiVersionStatus.RETIRED) {
+      throw new AppError(
+        "VERSION_RETIRED",
+        `Api version ${scope.apiVersionId} is RETIRED; its test case set is read-only`,
+        {
+          projectId: scope.projectId,
+          apiId: scope.apiId,
+          apiVersionId: scope.apiVersionId,
+          status: apiVersion.status,
+        },
       );
     }
 

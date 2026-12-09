@@ -3,9 +3,11 @@ import test from "node:test";
 
 import type { FastifyInstance } from "fastify";
 
+import { ApiManagementService, TestCaseService } from "../src/app/index.js";
 import type { Api, ApiVersion, Project } from "../src/domain/index.js";
 import type { TestCase, TestCaseVersion } from "../src/domain/index.js";
 import { buildServer, type ApiErrorBody } from "../src/server.js";
+import { createMemoryRepositories } from "../src/storage/index.js";
 
 interface CaseDetail extends TestCase {
   currentVersion: TestCaseVersion;
@@ -324,6 +326,144 @@ test("用例 REST：apiVersionId 校验与跨版本 CASE_NOT_FOUND", async () =>
   }
 });
 
+test("用例 REST：RETIRED 版本拒绝写操作，读操作仍可用（40405）", async () => {
+  const app = buildServer();
+  try {
+    const seedValue = await seed(app);
+    const created = await createCase(app, seedValue);
+    const transitionsUrl = `/api/v1/projects/${seedValue.project.id}/apis/${seedValue.api.id}/versions/${seedValue.version.id}/transitions`;
+
+    for (const to of ["ACTIVE", "DEPRECATED", "RETIRED"] as const) {
+      const response = await invoke(app, "POST", transitionsUrl, { to });
+      assert.equal(response.statusCode, 200, response.body);
+    }
+
+    const expectRetired = (response: { statusCode: number; json: () => unknown }): void => {
+      assert.equal(response.statusCode, 404);
+      assert.equal(errorOf(response).code, "VERSION_RETIRED");
+      assert.equal(errorOf(response).numericCode, 40405);
+    };
+
+    expectRetired(await invoke(app, "POST", seedValue.casesUrl, casePayload()));
+    expectRetired(
+      await invoke(app, "PATCH", `${seedValue.casesUrl}/${created.id}`, { name: "下线后改名" }),
+    );
+    expectRetired(
+      await invoke(app, "POST", `${seedValue.casesUrl}/${created.id}/submit-for-review`),
+    );
+    expectRetired(await invoke(app, "POST", `${seedValue.casesUrl}/${created.id}/accept`));
+    expectRetired(
+      await invoke(app, "POST", `${seedValue.casesUrl}/${created.id}/deprecate`, {
+        reason: "版本下线",
+      }),
+    );
+
+    const list = await invoke(app, "GET", seedValue.casesUrl);
+    assert.equal(list.statusCode, 200);
+    assert.equal((list.json() as { items: TestCase[] }).items.length, 1);
+
+    const detail = await invoke(app, "GET", `${seedValue.casesUrl}/${created.id}`);
+    assert.equal(detail.statusCode, 200);
+    assert.equal((detail.json() as CaseDetail).status, "DRAFT");
+  } finally {
+    await app.close();
+  }
+});
+
+test("用例 REST：PATCH provenance 只允许原样带回，改写返回 40901", async () => {
+  const app = buildServer();
+  try {
+    const seedValue = await seed(app);
+    const created = await createCase(app, seedValue);
+    const caseUrl = `${seedValue.casesUrl}/${created.id}`;
+
+    const unchanged = await invoke(app, "PATCH", caseUrl, {
+      name: "正常创建订单（改）",
+      provenance: { createdBy: "alice", source: "manual" },
+    });
+    assert.equal(unchanged.statusCode, 200, unchanged.body);
+    const unchangedBody = unchanged.json() as CaseDetail;
+    assert.equal(unchangedBody.currentVersion.versionNo, 2);
+    assert.equal(unchangedBody.provenance.createdBy, "alice");
+
+    const changedBy = await invoke(app, "PATCH", caseUrl, {
+      provenance: { source: "manual", createdBy: "mallory" },
+    });
+    assert.equal(changedBy.statusCode, 409);
+    assert.equal(errorOf(changedBy).code, "CASE_PROVENANCE_IMMUTABLE");
+    assert.equal(errorOf(changedBy).numericCode, 40901);
+
+    const changedSource = await invoke(app, "PATCH", caseUrl, {
+      provenance: { source: "agent", createdBy: "alice", agentId: "evil-agent" },
+    });
+    assert.equal(changedSource.statusCode, 409);
+    assert.equal(errorOf(changedSource).code, "CASE_PROVENANCE_IMMUTABLE");
+    assert.equal(errorOf(changedSource).numericCode, 40901);
+
+    const after = await invoke(app, "GET", caseUrl);
+    assert.equal((after.json() as CaseDetail).provenance.createdBy, "alice");
+    assert.equal((after.json() as CaseDetail).provenance.source, "manual");
+
+    const versions = await invoke(app, "GET", `${caseUrl}/versions`);
+    assert.equal((versions.json() as { items: TestCaseVersion[] }).items.length, 2);
+  } finally {
+    await app.close();
+  }
+});
+
+test("用例 REST：clone/agent provenance 条件必填", async () => {
+  const app = buildServer();
+  try {
+    const seedValue = await seed(app);
+
+    const cloneMissing = await invoke(app, "POST", seedValue.casesUrl, {
+      ...casePayload(),
+      provenance: { source: "clone", createdBy: "alice" },
+    });
+    assert.equal(cloneMissing.statusCode, 400);
+    assert.equal(errorOf(cloneMissing).code, "VALIDATION_ERROR");
+    assert.equal(errorOf(cloneMissing).numericCode, 40001);
+    assert.match(
+      (errorOf(cloneMissing).details?.issues as string[]).join("\n"),
+      /provenance\.clonedFrom is required when provenance\.source is clone/,
+    );
+
+    const agentMissing = await invoke(app, "POST", seedValue.casesUrl, {
+      ...casePayload(),
+      provenance: { source: "agent", createdBy: "t09-agent" },
+    });
+    assert.equal(agentMissing.statusCode, 400);
+    assert.equal(errorOf(agentMissing).code, "VALIDATION_ERROR");
+    assert.match(
+      (errorOf(agentMissing).details?.issues as string[]).join("\n"),
+      /provenance\.agentId is required when provenance\.source is agent/,
+    );
+
+    const cloneOk = await invoke(app, "POST", seedValue.casesUrl, {
+      ...casePayload(),
+      provenance: {
+        source: "clone",
+        createdBy: "alice",
+        clonedFrom: { caseId: "case_source", versionId: "casever_source" },
+      },
+    });
+    assert.equal(cloneOk.statusCode, 201, cloneOk.body);
+    assert.deepEqual((cloneOk.json() as CaseDetail).provenance.clonedFrom, {
+      caseId: "case_source",
+      versionId: "casever_source",
+    });
+
+    const agentOk = await invoke(app, "POST", seedValue.casesUrl, {
+      ...casePayload(),
+      provenance: { source: "agent", createdBy: "t09-agent", agentId: "case-writer" },
+    });
+    assert.equal(agentOk.statusCode, 201, agentOk.body);
+    assert.equal((agentOk.json() as CaseDetail).provenance.agentId, "case-writer");
+  } finally {
+    await app.close();
+  }
+});
+
 test("用例 REST：请求 Schema 校验与归档项目拒绝写操作", async () => {
   const app = buildServer();
   try {
@@ -364,6 +504,83 @@ test("用例 REST：请求 Schema 校验与归档项目拒绝写操作", async (
 
     const readable = await invoke(app, "GET", seedValue.casesUrl);
     assert.equal(readable.statusCode, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+test("用例 REST：入参 __proto__ 被拒绝，出参 __proto__ 键保留且无原型污染", async () => {
+  // 注入共享仓储的应用服务：用服务层直接构造含 __proto__ 自有键的用例，
+  // 再经 REST 读取，验证响应 JSON 序列化不会丢键；同时验证入参 JSON
+  // 解析器（secure-json-parse）会拒绝 __proto__，构成第一道防线。
+  const repositories = createMemoryRepositories();
+  const apiManagement = new ApiManagementService(repositories);
+  const testCases = new TestCaseService(repositories);
+  const app = buildServer({ deps: { apiManagement, testCase: testCases } });
+  try {
+    const project = await apiManagement.createProject({ name: "原型测试" });
+    const api = await apiManagement.createApi(project.id, {
+      name: "创建订单",
+      service: "order-service",
+      method: "POST",
+      pathPattern: "/order/create",
+    });
+    const version = await apiManagement.createVersion(project.id, api.id, {
+      versionLabel: "v1",
+      versionSource: "MANUAL",
+    });
+    const casesUrl = `/api/v1/projects/${project.id}/apis/${api.id}/versions/${version.id}/cases`;
+
+    // HTTP 入参是 JSON，JSON.parse 会创建真正的自有 __proto__ 数据键。
+    const rejected = await invoke(app, "POST", casesUrl, {
+      ...casePayload(),
+      request: {
+        method: "POST",
+        path: "/order/create",
+        headers: JSON.parse('{"__proto__":"evil"}'),
+      },
+    });
+    assert.equal(rejected.statusCode, 400);
+    assert.equal(errorOf(rejected).code, "VALIDATION_ERROR");
+
+    // 服务层写入（等价于内部来源）保留 __proto__ 自有键，REST 读取须原样返回。
+    const created = await testCases.createCase(
+      { projectId: project.id, apiId: api.id, apiVersionId: version.id },
+      {
+        name: "正常创建订单",
+        request: {
+          method: "POST",
+          path: "/order/create",
+          headers: JSON.parse('{"__proto__":"req-proto","X-Trace":"req"}'),
+          query: JSON.parse('{"__proto__":"q-proto"}'),
+          body: JSON.parse('{"__proto__":{"polluted":true},"ok":1}'),
+        },
+        expectedResponse: {
+          statusCode: 200,
+          headers: JSON.parse('{"__proto__":"resp-proto","X-Trace":"resp"}'),
+          body: JSON.parse('{"__proto__":{"polluted":true},"ok":true}'),
+        },
+        provenance: { source: "manual", createdBy: "alice" },
+      },
+    );
+
+    const detailResponse = await invoke(app, "GET", `${casesUrl}/${created.id}`);
+    assert.equal(detailResponse.statusCode, 200, detailResponse.body);
+    const detail = detailResponse.json() as CaseDetail;
+
+    assert.ok(Object.hasOwn(detail.request.headers!, "__proto__"));
+    assert.equal(detail.request.headers!["__proto__"], "req-proto");
+    assert.ok(Object.hasOwn(detail.request.query!, "__proto__"));
+    assert.equal(detail.request.query!["__proto__"], "q-proto");
+    assert.ok(Object.hasOwn(detail.request.body as object, "__proto__"));
+    assert.ok(Object.hasOwn(detail.expectedResponse.headers!, "__proto__"));
+    assert.equal(detail.expectedResponse.headers!["__proto__"], "resp-proto");
+    assert.ok(Object.hasOwn(detail.expectedResponse.body as object, "__proto__"));
+    assert.equal(Object.getPrototypeOf(detail.expectedResponse.headers), Object.prototype);
+
+    // 响应 JSON 解析后不得污染全局原型。
+    assert.equal(({} as Record<string, unknown>)["polluted"], undefined);
+    assert.equal(Object.hasOwn(Object.prototype, "polluted"), false);
   } finally {
     await app.close();
   }
