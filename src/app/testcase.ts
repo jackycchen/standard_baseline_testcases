@@ -53,6 +53,39 @@ export interface TestCaseDetail extends TestCase {
   currentVersion: TestCaseVersion;
 }
 
+/**
+ * 标准测试集导出格式版本（PRD 9.4 F-057）。
+ *
+ * 仅在导出载荷结构发生不兼容变化时递增；消费者应以此判断解析方式。
+ */
+export const STANDARD_TEST_SET_FORMAT_VERSION = "1.0";
+
+/** 导出中的单条已采纳用例：稳定标识 + 冻结版本快照。 */
+export interface StandardTestCaseExportItem {
+  /** 稳定用例标识，多次修改不变。 */
+  caseId: string;
+  /** 当前不可变版本 TestCaseVersion.id。 */
+  caseVersionId: string;
+  /** 当前版本序号，从 1 开始单调递增。 */
+  versionNo: number;
+  /** 冻结内容的规范化 SHA-256 摘要。 */
+  contentHash: string;
+  /** 冻结的用例内容（不可变版本快照）。 */
+  content: TestCaseContent;
+}
+
+/**
+ * 标准测试集只读导出载荷（PRD 9.4 F-052 / F-057）。
+ *
+ * 只包含 ADOPTED 用例，按 caseId 码元升序稳定排列，不携带导出时间。
+ * 消费者可用 contentHash 比较版本内容，不依赖 JSON 对象键的序列化顺序。
+ */
+export interface StandardTestSetExport {
+  formatVersion: typeof STANDARD_TEST_SET_FORMAT_VERSION;
+  scope: TestCaseScope;
+  cases: StandardTestCaseExportItem[];
+}
+
 export interface TestCaseServiceDependencies extends Repositories {
   clock?: Clock;
   ids?: IdGenerator;
@@ -123,6 +156,44 @@ export class TestCaseService {
       return cases;
     }
     return cases.filter((testCase) => testCase.status === filter.status);
+  }
+
+  /**
+   * 只读导出该接口版本的标准测试集（PRD 9.4 F-052 / F-057）。
+   *
+   * 语义：
+   * - 仅 ADOPTED 用例进入标准集，DRAFT / PENDING_REVIEW / DEPRECATED 一律排除；
+   * - 每条用例取 currentVersionId 指向的不可变版本，导出其版本快照而非当前投影，
+   *   因此用例再次修改后导出会指向新版本，旧版本仍保留在版本链中；
+   * - 按 caseId 码元升序稳定排序，空集合返回 `cases: []`，载荷不含导出时间；
+   * - 读路径沿用 TestCase 只读语义：已归档项目与 RETIRED 版本仍允许导出。
+   */
+  async exportStandardTestSet(scope: TestCaseScope): Promise<StandardTestSetExport> {
+    const adopted = await this.listCases(scope, { status: TestCaseStatus.ADOPTED });
+    // 稳定排序：与仓储的 createdAt 返回顺序解耦，使用码元比较避免 locale 差异。
+    adopted.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+
+    const cases: StandardTestCaseExportItem[] = [];
+    for (const testCase of adopted) {
+      const version = await this.requireCurrentVersion(testCase);
+      cases.push({
+        caseId: testCase.id,
+        caseVersionId: version.id,
+        versionNo: version.versionNo,
+        contentHash: version.contentHash,
+        content: version.content,
+      });
+    }
+
+    return {
+      formatVersion: STANDARD_TEST_SET_FORMAT_VERSION,
+      scope: {
+        projectId: scope.projectId,
+        apiId: scope.apiId,
+        apiVersionId: scope.apiVersionId,
+      },
+      cases,
+    };
   }
 
   /**
@@ -334,15 +405,19 @@ export class TestCaseService {
   }
 
   private async toDetail(testCase: TestCase): Promise<TestCaseDetail> {
+    return { ...testCase, currentVersion: await this.requireCurrentVersion(testCase) };
+  }
+
+  private async requireCurrentVersion(testCase: TestCase): Promise<TestCaseVersion> {
     const currentVersion = await this.testCaseVersions.findById(testCase.currentVersionId);
-    if (currentVersion === null) {
+    if (currentVersion === null || currentVersion.caseId !== testCase.id) {
       throw new AppError(
         "INTERNAL_ERROR",
         `Current version ${testCase.currentVersionId} of test case ${testCase.id} was not found`,
         { caseId: testCase.id, versionId: testCase.currentVersionId },
       );
     }
-    return { ...testCase, currentVersion };
+    return currentVersion;
   }
 
   /** 校验作用域存在且归属一致；写操作额外拒绝已归档项目。 */
