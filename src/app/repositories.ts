@@ -6,6 +6,7 @@
  */
 import type { Api, ApiMethod } from "../domain/api.js";
 import type { ApiVersion } from "../domain/api-version.js";
+import type { Baseline, NewBaseline } from "../domain/baseline.js";
 import type { Project } from "../domain/project.js";
 import type { TestCase } from "../domain/test-case.js";
 import type { NewTestCaseVersion, TestCaseVersion } from "../domain/test-case-version.js";
@@ -129,10 +130,39 @@ export interface TestCaseVersionRepository {
   latestByCase(caseId: string): Promise<TestCaseVersion | null>;
 }
 
+/** 原子追加基线的结果；版本号由仓储在写事务内分配。 */
+export type AppendBaselineResult =
+  | { readonly ok: true; readonly baseline: Baseline }
+  | { readonly ok: false; readonly reason: "VERSION_CONFLICT" };
+
+/**
+ * 基线仓储端口。
+ *
+ * `appendNext` 必须在同一个同步执行段（PostgreSQL：单事务 + 唯一约束）内完成
+ * 「求当前最大 versionNo + 写入 baseline + baseline_item」，从而保证同一
+ * ApiVersion 下版本号从 1 递增且唯一；并发冲突返回 VERSION_CONFLICT 由应用层重试。
+ *
+ * 已发布基线除 `isCurrent` 指针外不可修改，因此端口不暴露 update / delete；
+ * `setCurrent` 只切换同一 ApiVersion 内的生效指针，并保证至多一个 current。
+ */
+export interface BaselineRepository {
+  appendNext(baseline: NewBaseline): Promise<AppendBaselineResult>;
+  findById(baselineId: string): Promise<Baseline | null>;
+  findByApiVersionAndVersionNo(
+    apiVersionId: string,
+    versionNo: number,
+  ): Promise<Baseline | null>;
+  listByApiVersion(apiVersionId: string): Promise<Baseline[]>;
+  findCurrent(apiVersionId: string): Promise<Baseline | null>;
+  /** 把 apiVersionId 下的生效基线切换为 baselineId；传 null 表示清除。 */
+  setCurrent(apiVersionId: string, baselineId: string | null): Promise<void>;
+}
+
 export interface Repositories {
   projects: ProjectRepository;
   apis: ApiRepository;
   versions: ApiVersionRepository;
   testCases: TestCaseRepository;
   testCaseVersions: TestCaseVersionRepository;
+  baselines: BaselineRepository;
 }

@@ -93,6 +93,42 @@ export const ERROR_CATALOG = {
     numericCode: 40901,
     message: "Test case was modified concurrently; please retry",
   },
+  /** 基线不存在；PRD 9.10.6 中 40402 表示「无生效基线」。 */
+  BASELINE_NOT_FOUND: {
+    httpStatus: 404,
+    numericCode: 40402,
+    message: "Baseline not found",
+  },
+  /** 基线至少要包含一条 ADOPTED 用例。 */
+  BASELINE_EMPTY: {
+    httpStatus: 400,
+    numericCode: 40001,
+    message: "A baseline requires at least one ADOPTED test case",
+  },
+  /** 发布基线必须填写变更说明（F-086）。 */
+  BASELINE_NOTE_REQUIRED: {
+    httpStatus: 400,
+    numericCode: 40001,
+    message: "A non-empty change note is required to publish a baseline",
+  },
+  /** 只有 ADOPTED 用例可以进入基线（F-081）。 */
+  BASELINE_CASE_NOT_ADOPTED: {
+    httpStatus: 409,
+    numericCode: 40901,
+    message: "Only ADOPTED test cases can be included in a baseline",
+  },
+  /** 基线发布后冻结，任何内容/元数据修改都被拒绝。 */
+  BASELINE_NOT_EDITABLE: {
+    httpStatus: 409,
+    numericCode: 40901,
+    message: "Published baselines are immutable",
+  },
+  /** 并发发布在有限重试后仍然版本号冲突。 */
+  BASELINE_CONFLICT: {
+    httpStatus: 409,
+    numericCode: 40901,
+    message: "Baseline version conflict; please retry",
+  },
   INTERNAL_ERROR: { httpStatus: 500, numericCode: 50001, message: "Internal server error" },
 } as const satisfies Record<string, ErrorDefinition>;
 
